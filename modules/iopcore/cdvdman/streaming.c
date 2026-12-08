@@ -11,9 +11,13 @@ static int ReadSectors(int maxcount, void *buffer);
 static int StFillStreamBuffer(void);
 static void StStartFillStreamBuffer(void);
 
+/* ~5 ms retry backoff (184,320 ticks at 36.864 MHz) when a stream refill collides with
+ * an in-flight non-stream sceCdRead, replacing the legacy ~200 ms stall. */
+#define STM_SCHEDULE_RETRY_TICKS 0x0002D000
+
 static unsigned int StmScheduleCb(void *arg)
 {
-    return ((StFillStreamBuffer() >= 0) ? 0 : 0x00704000);
+    return ((StFillStreamBuffer() >= 0) ? 0 : STM_SCHEDULE_RETRY_TICKS);
 }
 
 static void StmCallback(void)
@@ -93,7 +97,7 @@ static void StStartFillStreamBuffer(void)
 
     if (StFillStreamBuffer() < 0) {
         DPRINTF("StmCallback: Rescheduling read.\n");
-        StmScheduleClock.lo = 0x00704000;
+        StmScheduleClock.lo = STM_SCHEDULE_RETRY_TICKS;
         StmScheduleClock.hi = 0;
         SetAlarm(&StmScheduleClock, &StmScheduleCb, &cdvdman_stat.StreamingData);
     }

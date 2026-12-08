@@ -1,6 +1,7 @@
 IOP_BIN = ds34bt.irx
-IOP_OBJS = ds34bt.o smsutils.o imports.o
+IOP_OBJS = ds34bt.o hid_gamepad.o smsutils.o imports.o
 
+VPATH = .:../../pademu
 IOP_INCS += -I../../../include/
 
 include $(PS2SDK)/Defs.make

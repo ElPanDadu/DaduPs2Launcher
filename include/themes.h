@@ -176,5 +176,6 @@ void drawPS5FocusPointer(int x, int y);
 void drawPS5GameHeaderArtwork(const char *title, int x, int y, int w, int h);
 void rmDrawRoundedRect(int x, int y, int w, int h, int r, u64 color);
 void rmDrawRoundedRectWide(int x, int y, int w, int h, int r, u64 color);
+void rmDrawRoundedSquareThumbnailWide(GSTEXTURE *texture, int x, int y, int w, int h, int r);
 
 #endif

@@ -71,27 +71,27 @@ ifneq ($(GIT_TAG),latest)
 endif
 endif
 
-FRONTEND_OBJS = pad.o xparam.o fntsys.o renderman.o menusys.o OSDHistory.o system.o lang.o lang_internal.o config.o hdd.o dialogs.o \
-		dia.o ioman.o texcache.o themes.o supportbase.o bdmsupport.o ethsupport.o hddsupport.o zso.o lz4.o \
-		appsupport.o gui.o guigame.o textures.o opl.o atlas.o nbns.o httpclient.o gsm.o cheatman.o sound.o ps2cnf.o
+FRONTEND_OBJS = pad.o xparam.o fntsys.o renderman.o p5ui.o ps5classic_ui.o menusys.o OSDHistory.o system.o lang.o lang_internal.o config.o hdd.o dialogs.o \
+		dia.o ioman.o texcache.o themes.o supportbase.o bdmsupport.o ethsupport.o udpfssupport.o hddsupport.o zso.o lz4.o \
+		appsupport.o gui.o guigame.o textures.o opl.o atlas.o httpclient.o gsm.o cheatman.o sound.o ps2cnf.o
 
 IOP_OBJS =	iomanx.o filexio.o ps2fs.o usbd.o bdmevent.o \
 		bdm.o bdmfs_fatfs.o usbmass_bd.o iLinkman.o IEEE1394_bd.o mx4sio_bd.o \
 		ps2atad.o hdpro_atad.o poweroff.o ps2hdd.o xhdd.o genvmc.o lwnbdsvr.o \
-		ps2dev9.o smsutils.o ps2ip.o smap.o httpclient-iop.o netman.o ps2ips.o nbns-iop.o \
+		ps2dev9.o smsutils.o ps2ip.o smap.o httpclient-iop.o netman.o ps2ips.o \
+		udpfs_smap.o udpfs_ministack.o udpfs_ioman.o udpfs_fhi.o \
 		isofs.o \
 		sio2man.o padman.o mcman.o mcserv.o \
-		bdm_mcemu.o hdd_mcemu.o smb_mcemu.o \
+		bdm_mcemu.o hdd_mcemu.o udpfs_mcemu.o \
 		iremsndpatch.o apemodpatch.o f2techioppatch.o cleareffects.o resetspu.o \
 		libsd.o audsrv.o
 
 EECORE_OBJS = ee_core.o ioprp.o util.o \
 		udnl.o imgdrv.o eesync.o \
-		bdm_cdvdman.o bdm_ata_cdvdman.o IOPRP_img.o smb_cdvdman.o \
-		hdd_cdvdman.o hdd_hdpro_cdvdman.o cdvdfsv.o \
-		ingame_smstcpip.o smap_ingame.o smbman.o smbinit.o
+		bdm_cdvdman.o bdm_ata_cdvdman.o IOPRP_img.o udpfs_cdvdman.o \
+		hdd_cdvdman.o hdd_hdpro_cdvdman.o cdvdfsv.o
 
-PNG_ASSETS = loader Instagram_icon logo square cross circle triangle focus
+PNG_ASSETS = loader logo square cross circle triangle focus
 	# unused icons - up down l1 l2 l3 r1 r2 r3
 
 COVER_ASSETS = $(basename $(notdir $(wildcard covers/*.png)))
@@ -119,7 +119,7 @@ PNG_ASSETS_DIR = gfx/
 MAPFILE = opl.map
 EE_LDFLAGS += -Wl,-Map,$(MAPFILE)
 
-EE_LIBS = -L$(PS2SDK)/ports/lib -L$(GSKIT)/lib -L./lib -lgskit -ldmakit -lpoweroff -lfileXio -lpatches -lpng -lz -lmc -lfreetype -lvux -lcdvd -lnetman -lps2ips -laudsrv -lvorbisfile -lvorbis -logg -lpadx -lelf-loader-nocolour
+EE_LIBS = -L$(PS2SDK)/ports/lib -L$(GSKIT)/lib -L./lib -lgskit -ldmakit -lpoweroff -lfileXio -lpatches -lpng -ljpeg -lz -lmc -lfreetype -lvux -lcdvd -lnetman -lps2ips -laudsrv -lvorbisfile -lvorbis -logg -lpadx -lelf-loader-nocolour
 EE_INCS += -I$(PS2SDK)/ports/include -I$(PS2SDK)/ports/include/freetype2 -I$(GSKIT)/include -I$(GSKIT)/ee/dma/include -I$(GSKIT)/ee/gs/include -Imodules/iopcore/common -Imodules/network/common -Imodules/hdd/common -Iinclude
 BIN2C = $(PS2SDK)/bin/bin2c
 
@@ -271,7 +271,7 @@ clean:	download_lwNBD
 	echo " -cdvdman"
 	$(MAKE) -C modules/iopcore/cdvdman USE_BDM=1 clean
 	$(MAKE) -C modules/iopcore/cdvdman USE_BDM_ATA=1 clean
-	$(MAKE) -C modules/iopcore/cdvdman USE_SMB=1 clean
+	$(MAKE) -C modules/iopcore/cdvdman USE_UDPFS=1 clean
 	$(MAKE) -C modules/iopcore/cdvdman USE_HDD=1 clean
 	$(MAKE) -C modules/iopcore/cdvdman USE_HDPRO=1 clean
 	echo " -cdvdfsv"
@@ -293,14 +293,14 @@ clean:	download_lwNBD
 	$(MAKE) -C modules/bdmevent clean
 	echo " -SMSUTILS"
 	$(MAKE) -C modules/network/SMSUTILS clean
-	echo " -SMSTCPIP"
-	$(MAKE) -C modules/network/SMSTCPIP clean
-	echo " -in-game SMAP"
-	$(MAKE) -C modules/network/smap-ingame clean
-	echo " -smbinit"
-	$(MAKE) -C modules/network/smbinit clean
-	echo " -nbns"
-	$(MAKE) -C modules/network/nbns clean
+	echo " -udpfs_smap"
+	$(MAKE) -C modules/network/udpfs_smap clean
+	echo " -udpfs_ministack"
+	$(MAKE) -C modules/network/udpfs_ministack clean
+	echo " -udpfs_ioman"
+	$(MAKE) -C modules/network/udpfs_ioman clean
+	echo " -udpfs_fhi"
+	$(MAKE) -C modules/network/udpfs_fhi clean
 	echo " -httpclient"
 	$(MAKE) -C modules/network/httpclient clean
 	echo " -xhdd"
@@ -308,7 +308,7 @@ clean:	download_lwNBD
 	echo " -mcemu"
 	$(MAKE) -C modules/mcemu USE_BDM=1 clean
 	$(MAKE) -C modules/mcemu USE_HDD=1 clean
-	$(MAKE) -C modules/mcemu USE_SMB=1 clean
+	$(MAKE) -C modules/mcemu USE_UDPFS=1 clean
 	echo " -genvmc"
 	$(MAKE) -C modules/vmc/genvmc clean
 	echo " -lwnbdsvr"
@@ -412,10 +412,10 @@ modules/iopcore/cdvdman/bdm_ata_cdvdman.irx: modules/iopcore/cdvdman
 $(EE_ASM_DIR)bdm_ata_cdvdman.c: modules/iopcore/cdvdman/bdm_ata_cdvdman.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ bdm_ata_cdvdman_irx
 
-modules/iopcore/cdvdman/smb_cdvdman.irx: modules/iopcore/cdvdman
-	$(MAKE) $(CDVDMAN_PS2LOGO_FLAGS) $(CDVDMAN_DEBUG_FLAGS) USE_SMB=1 -C $< all
+modules/iopcore/cdvdman/udpfs_cdvdman.irx: modules/iopcore/cdvdman
+	$(MAKE) $(CDVDMAN_PS2LOGO_FLAGS) $(CDVDMAN_DEBUG_FLAGS) USE_UDPFS=1 -C $< all
 
-$(EE_ASM_DIR)smb_cdvdman.c: modules/iopcore/cdvdman/smb_cdvdman.irx | $(EE_ASM_DIR)
+$(EE_ASM_DIR)udpfs_cdvdman.c: modules/iopcore/cdvdman/udpfs_cdvdman.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
 modules/iopcore/cdvdman/hdd_cdvdman.irx: modules/iopcore/cdvdman
@@ -478,10 +478,10 @@ modules/mcemu/hdd_mcemu.irx: modules/mcemu
 $(EE_ASM_DIR)hdd_mcemu.c: modules/mcemu/hdd_mcemu.irx
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/mcemu/smb_mcemu.irx: modules/mcemu
-	$(MAKE) $(MCEMU_DEBUG_FLAGS) $(PADEMU_FLAGS) USE_SMB=1 -C $< all
+modules/mcemu/udpfs_mcemu.irx: modules/mcemu
+	$(MAKE) $(MCEMU_DEBUG_FLAGS) $(PADEMU_FLAGS) USE_UDPFS=1 -C $< all
 
-$(EE_ASM_DIR)smb_mcemu.c: modules/mcemu/smb_mcemu.irx
+$(EE_ASM_DIR)udpfs_mcemu.c: modules/mcemu/udpfs_mcemu.irx
 	$(BIN2C) $< $@ $(*F)_irx
 
 modules/isofs/isofs.irx: modules/isofs
@@ -523,7 +523,7 @@ modules/ds34usb/iop/ds34usb.irx: modules/ds34usb/iop
 $(EE_ASM_DIR)ds34usb.c: modules/ds34usb/iop/ds34usb.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/xboxusb/iop/xboxusb.irx: modules/xboxusb/iop/xboxusb.c modules/xboxusb/iop/imports.lst modules/xboxusb/iop/irx_imports.h
+modules/xboxusb/iop/xboxusb.irx: modules/xboxusb/iop/xboxusb.c modules/pademu/hid_gamepad.c modules/xboxusb/iop/imports.lst modules/xboxusb/iop/irx_imports.h
 	$(MAKE) -C modules/xboxusb/iop
 
 $(EE_ASM_DIR)xboxusb.c: modules/xboxusb/iop/xboxusb.irx | $(EE_ASM_DIR)
@@ -590,18 +590,6 @@ $(EE_ASM_DIR)smsutils.c: modules/network/SMSUTILS/SMSUTILS.irx | $(EE_ASM_DIR)
 $(EE_ASM_DIR)ps2ip.c: $(PS2SDK)/iop/irx/ps2ip-nm.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/network/SMSTCPIP/SMSTCPIP.irx: modules/network/SMSTCPIP
-	$(MAKE) $(SMSTCPIP_INGAME_CFLAGS) -C $< rebuild
-
-$(EE_ASM_DIR)ingame_smstcpip.c: modules/network/SMSTCPIP/SMSTCPIP.irx | $(EE_ASM_DIR)
-	$(BIN2C) $< $@ $(*F)_irx
-
-modules/network/smap-ingame/smap.irx: modules/network/smap-ingame
-	$(MAKE) -C $<
-
-$(EE_ASM_DIR)smap_ingame.c: modules/network/smap-ingame/smap.irx | $(EE_ASM_DIR)
-	$(BIN2C) $< $@ $(*F)_irx
-
 $(EE_ASM_DIR)smap.c: $(PS2SDK)/iop/irx/smap.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
@@ -611,13 +599,28 @@ $(EE_ASM_DIR)netman.c: $(PS2SDK)/iop/irx/netman.irx | $(EE_ASM_DIR)
 $(EE_ASM_DIR)ps2ips.c: $(PS2SDK)/iop/irx/ps2ips.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-$(EE_ASM_DIR)smbman.c: $(PS2SDK)/iop/irx/smbman.irx | $(EE_ASM_DIR)
-	$(BIN2C) $< $@ $(*F)_irx
-
-modules/network/smbinit/smbinit.irx: modules/network/smbinit
+modules/network/udpfs_smap/udpfs_smap.irx: modules/network/udpfs_smap
 	$(MAKE) -C $<
 
-$(EE_ASM_DIR)smbinit.c: modules/network/smbinit/smbinit.irx | $(EE_ASM_DIR)
+$(EE_ASM_DIR)udpfs_smap.c: modules/network/udpfs_smap/udpfs_smap.irx | $(EE_ASM_DIR)
+	$(BIN2C) $< $@ $(*F)_irx
+
+modules/network/udpfs_ministack/udpfs_ministack.irx: modules/network/udpfs_ministack
+	$(MAKE) -C $<
+
+$(EE_ASM_DIR)udpfs_ministack.c: modules/network/udpfs_ministack/udpfs_ministack.irx | $(EE_ASM_DIR)
+	$(BIN2C) $< $@ $(*F)_irx
+
+modules/network/udpfs_ioman/udpfs_ioman.irx: modules/network/udpfs_ioman
+	$(MAKE) -C $<
+
+$(EE_ASM_DIR)udpfs_ioman.c: modules/network/udpfs_ioman/udpfs_ioman.irx | $(EE_ASM_DIR)
+	$(BIN2C) $< $@ $(*F)_irx
+
+modules/network/udpfs_fhi/udpfs_fhi.irx: modules/network/udpfs_fhi
+	$(MAKE) -C $<
+
+$(EE_ASM_DIR)udpfs_fhi.c: modules/network/udpfs_fhi/udpfs_fhi.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
 $(EE_ASM_DIR)ps2atad.c: $(PS2SDK)/iop/irx/ata_bd.irx | $(EE_ASM_DIR)
@@ -673,12 +676,6 @@ modules/debug/ps2link/ps2link.irx: modules/debug/ps2link
 
 $(EE_ASM_DIR)ps2link.c: modules/debug/ps2link/ps2link.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
-
-modules/network/nbns/nbns.irx: modules/network/nbns
-	$(MAKE) -C $<
-
-$(EE_ASM_DIR)nbns-iop.c: modules/network/nbns/nbns.irx | $(EE_ASM_DIR)
-	$(BIN2C) $< $@ nbns_irx
 
 modules/network/httpclient/httpclient.irx: modules/network/httpclient
 	$(MAKE) -C $<

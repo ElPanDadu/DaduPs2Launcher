@@ -10,6 +10,8 @@
 #include "include/lang.h"
 #include "include/pad.h"
 #include "include/renderman.h"
+#include "include/p5ui.h"
+#include "include/menusys.h"
 #include "include/fntsys.h"
 #include "include/themes.h"
 #include "include/textures.h"
@@ -188,17 +190,6 @@ static void diaDrawPS5FocusArrow(int cx, int cy, int size, int up)
         diaDrawPS5Triangle(cx, cy - (up ? 0 : size / 2), size / 2, up, GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80));
 }
 
-static void diaDrawPS5FooterIconText(int iconId, const char *text, int x, int y, int font)
-{
-    GSTEXTURE *icon = thmGetTexture(iconId);
-    int iconSize = 14;
-    int gap = 6;
-
-    if (icon != NULL && icon->Mem != NULL)
-        rmDrawPixmap(icon, x, y, ALIGN_LEFT | ALIGN_VCENTER, iconSize, iconSize, 1, GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80));
-    fntRenderString(font, x + iconSize + gap, y, ALIGN_LEFT | ALIGN_VCENTER, 0, 0, text, GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80));
-}
-
 static int diaParseIp(const char *text, int *parts)
 {
     int a = 192, b = 168, c = 0, d = 0;
@@ -263,7 +254,7 @@ int diaShowIpEditor(char *text, int maxLen)
     clock_t ipHoldStarted = 0;
 
     if (!gPS5Mode)
-        return diaShowKeyb(text, maxLen, 0, "SMB Server IP");
+        return diaShowKeyb(text, maxLen, 0, "PS2 IP Address");
 
     padStoreSettings(ipPadSettings);
     setButtonDelay(KEY_LEFT, DIA_PS5_IP_SET_SPEED_SLOW);
@@ -320,6 +311,7 @@ int diaShowIpEditor(char *text, int maxLen)
             }
         }
 
+        ps5PollXboxNavigation();
         readPads();
 
         {
@@ -350,29 +342,46 @@ int diaShowIpEditor(char *text, int maxLen)
         }
 
         rmStartFrame();
-        rmDrawRect(0, 0, screenWidth, screenHeight, GS_SETREG_RGBA(0, 0, 0, 0x80));
+        p5DrawBackdrop(P5_BG_SETTINGS, (unsigned int)clock());
+        p5DrawJaggedPanel(56, 126, screenWidth - 112, 224, 0);
+        p5DrawRansomText(thmGetPS5HeaderFont(), 76, 86, "SERVER IP", 1, 260);
 
         arrowX = segCenter[selected];
-        diaDrawPS5FocusArrow(arrowX, centerY - 32 + (pressDir < 0 ? tapOffset : 0), arrowSize, 1);
-        diaDrawPS5FocusArrow(arrowX, centerY + 38 - (pressDir > 0 ? tapOffset : 0), arrowSize, 0);
+        diaDrawPS5FocusArrow(arrowX, centerY - 36 + (pressDir < 0 ? tapOffset : 0), arrowSize, 1);
+        diaDrawPS5FocusArrow(arrowX, centerY + 42 - (pressDir > 0 ? tapOffset : 0), arrowSize, 0);
 
         // Re-walk the layout to draw numbers and dots
         curX = (screenWidth - totalW) / 2;
         for (i = 0; i < 4; i++) {
             int cx = curX + segW[i] / 2;
-            fntRenderString(font, cx, centerY, ALIGN_HCENTER | ALIGN_VCENTER, 0, 0, values[i], GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80));
+            if (i == selected) {
+                if (p5SkinIsPersona5()) {
+                    rmDrawQuadColor((float)(curX - 6), (float)(centerY - 26),
+                                    (float)(curX + segW[i] + 10), (float)(centerY - 28),
+                                    (float)(curX - 10), (float)(centerY + 28),
+                                    (float)(curX + segW[i] + 6), (float)(centerY + 26),
+                                    P5_COL_RED);
+                } else {
+                    rmDrawRoundedRect(curX - 8, centerY - 26, segW[i] + 16, 52, 6, GS_SETREG_RGBA(0x28, 0x28, 0x2E, 0x80));
+                }
+            }
+            fntRenderString(font, cx, centerY, ALIGN_HCENTER | ALIGN_VCENTER, 0, 0, values[i], P5_COL_WHITE);
             curX += segW[i];
             if (i < 3) {
                 curX += dotPad;
                 int dotX = curX + dotW / 2;
-                fntRenderString(font, dotX, centerY + 6, ALIGN_HCENTER | ALIGN_VCENTER, 0, 0, ".", GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80));
+                fntRenderString(font, dotX, centerY + 6, ALIGN_HCENTER | ALIGN_VCENTER, 0, 0, ".",
+                                p5SkinIsPersona5() ? P5_COL_CYAN : P5_COL_WHITE);
                 curX += dotW + dotPad;
             }
         }
 
-        diaDrawPS5FooterIconText(TRIANGLE_ICON, "Show Keyboard", screenWidth - 360, screenHeight - 20, footerFont);
-        diaDrawPS5FooterIconText(SQUARE_ICON, "Save", screenWidth - 206, screenHeight - 20, footerFont);
-        diaDrawPS5FooterIconText(CIRCLE_ICON, "Cancel", screenWidth - 106, screenHeight - 20, footerFont);
+        p5DrawFooterStrip(screenHeight - 42);
+        {
+            int rx = p5DrawRightHintBadge(CIRCLE_ICON, "Cancel", footerFont, screenWidth - 26, screenHeight - 19, 1);
+            rx = p5DrawRightHintBadge(SQUARE_ICON, "Save", footerFont, rx, screenHeight - 19, 1);
+            p5DrawRightHintBadge(TRIANGLE_ICON, "Keyboard", footerFont, rx, screenHeight - 19, 1);
+        }
 
         rmEndFrame();
         if (pressAnim > 0)
@@ -409,7 +418,7 @@ int diaShowIpEditor(char *text, int maxLen)
 
             sfxPlay(SFX_CONFIRM);
             snprintf(tmp, sizeof(tmp), "%d.%d.%d.%d", parts[0], parts[1], parts[2], parts[3]);
-            if (diaShowKeyb(tmp, sizeof(tmp), 0, "SMB Server IP")) {
+            if (diaShowKeyb(tmp, sizeof(tmp), 0, "PS2 IP Address")) {
                 if (diaNormalizeIpText(tmp, normalized, sizeof(normalized))) {
                     strncpy(text, normalized, maxLen - 1);
                     text[maxLen - 1] = '\0';
@@ -449,15 +458,14 @@ static int diaShowPS5Keyb(char *text, int maxLen, int hide_text, const char *tit
         int i, keyW, keyH, gap, startX, titleY, inputY, startY, footerY;
         int unitW, wideW, doneX, spaceX, spaceW;
         const char *display = hide_text ? mask : text;
-        int titleFont = thmGetPS5TitleFont();
         int semiFont = thmGetPS5SemiBoldFont();
         int headerFont = thmGetPS5HeaderFont();
-        GSTEXTURE *circleIcon;
 
+        ps5PollXboxNavigation();
         readPads();
 
         rmStartFrame();
-        rmDrawRect(0, 0, screenWidth, screenHeight, GS_SETREG_RGBA(0, 0, 0, 0x80));
+        p5DrawBackdrop(P5_BG_SETTINGS, (unsigned int)clock());
 
         startX = screenWidth * 75 / 1000;
         gap = screenWidth >= 960 ? screenWidth * 5 / 1920 : 2;
@@ -549,15 +557,22 @@ static int diaShowPS5Keyb(char *text, int maxLen, int hide_text, const char *tit
         if (selected >= keyCount)
             selected = keyCount - 1;
 
-        fntRenderString(titleFont, startX, titleY, ALIGN_LEFT, 0, 0, title != NULL ? title : "Keyboard", GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80));
-        fntRenderString(headerFont, startX + keyW / 25, inputY, ALIGN_LEFT, 0, 0, display, GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80));
+        p5DrawRansomText(headerFont, startX, titleY, title != NULL ? title : "KEYBOARD", 1, screenWidth - startX * 2);
+        p5DrawJaggedPanel(startX - 4, inputY - 8, screenWidth - startX * 2 + 8, 36, 0);
+        fntRenderString(headerFont, startX + 8, inputY + 10, ALIGN_LEFT | ALIGN_VCENTER, 0, 0, display, P5_COL_WHITE);
+
+        /* Backing dark cutout panel for keyboard grid */
+        p5DrawJaggedPanel(startX - 8, startY - 8, screenWidth - startX * 2 + 16, (keyH + gap) * 5 + 14, 1);
 
         for (i = 0; i < keyCount; i++) {
             int focused = i == selected;
             char label[16];
             const char *displayLabel = keys[i].label;
-            u64 keyColor = focused ? GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80) : GS_SETREG_RGBA(0x1C, 0x1C, 0x1C, 0x80);
-            u64 textColor = focused ? GS_SETREG_RGBA(0, 0, 0, 0x80) : GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80);
+            float kx = (float)keys[i].x;
+            float ky = (float)keys[i].y;
+            float kw = (float)keys[i].w;
+            float kh = (float)keys[i].h;
+            u64 textColor = P5_COL_WHITE;
 
             if (displayLabel == NULL) {
                 label[0] = keys[i].ch;
@@ -567,14 +582,27 @@ static int diaShowPS5Keyb(char *text, int maxLen, int hide_text, const char *tit
                 displayLabel = label;
             }
 
-            rmDrawRoundedRect(keys[i].x, keys[i].y, keys[i].w, keys[i].h, 2, keyColor);
+            if (p5SkinIsPersona5()) {
+                if (focused) {
+                    /* Persona 5 focused key: thick white border + scarlet fill */
+                    rmDrawQuadColor(kx - 2.0f, ky - 2.0f, kx + kw + 3.0f, ky - 3.0f,
+                                    kx - 3.0f, ky + kh + 2.0f, kx + kw + 2.0f, ky + kh + 1.0f, P5_COL_WHITE);
+                    rmDrawQuadColor(kx, ky, kx + kw + 1.0f, ky - 1.0f,
+                                    kx - 1.0f, ky + kh, kx + kw, ky + kh - 1.0f, P5_COL_RED);
+                } else {
+                    rmDrawQuadColor(kx + 1.0f, ky, kx + kw, ky,
+                                    kx, ky + kh, kx + kw - 1.0f, ky + kh, P5_COL_BLACK);
+                }
+            } else {
+                u64 keyColor = focused ? GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80) : GS_SETREG_RGBA(0x1C, 0x1C, 0x1C, 0x80);
+                textColor = focused ? GS_SETREG_RGBA(0x00, 0x00, 0x00, 0x80) : P5_COL_WHITE;
+                rmDrawRoundedRect(keys[i].x, keys[i].y, keys[i].w, keys[i].h, 2, keyColor);
+            }
             fntRenderString(semiFont, keys[i].x + keys[i].w / 2, keys[i].y + keys[i].h / 2, ALIGN_CENTER | ALIGN_VCENTER, 0, 0, displayLabel, textColor);
         }
 
-        circleIcon = thmGetTexture(CIRCLE_ICON);
-        if (circleIcon && circleIcon->Mem)
-            rmDrawPixmap(circleIcon, screenWidth - startX - 52, footerY, ALIGN_LEFT | ALIGN_VCENTER, 14, 14, 1, GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80));
-        fntRenderString(semiFont, screenWidth - startX - 32, footerY, ALIGN_LEFT | ALIGN_VCENTER, 0, 0, "Cancel", GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80));
+        p5DrawFooterStrip(screenHeight - 42);
+        p5DrawRightHintBadge(CIRCLE_ICON, "Cancel", semiFont, screenWidth - 26, footerY, 1);
 
         rmEndFrame();
 

@@ -60,8 +60,6 @@ IMPORT_BIN2C(iLinkman_irx);
 
 IMPORT_BIN2C(imgdrv_irx);
 
-IMPORT_BIN2C(ingame_smstcpip_irx);
-
 IMPORT_BIN2C(iomanx_irx);
 
 IMPORT_BIN2C(ioptrap_irx);
@@ -75,8 +73,6 @@ IMPORT_BIN2C(libsd_irx);
 IMPORT_BIN2C(mcman_irx);
 
 IMPORT_BIN2C(mcserv_irx);
-
-IMPORT_BIN2C(nbns_irx);
 
 IMPORT_BIN2C(netman_irx);
 
@@ -110,15 +106,17 @@ IMPORT_BIN2C(mx4sio_bd_irx);
 
 IMPORT_BIN2C(smap_irx);
 
-IMPORT_BIN2C(smap_ingame_irx);
+IMPORT_BIN2C(udpfs_cdvdman_irx);
 
-IMPORT_BIN2C(smb_mcemu_irx);
+IMPORT_BIN2C(udpfs_fhi_irx);
 
-IMPORT_BIN2C(smb_cdvdman_irx);
+IMPORT_BIN2C(udpfs_ioman_irx);
 
-IMPORT_BIN2C(smbinit_irx);
+IMPORT_BIN2C(udpfs_mcemu_irx);
 
-IMPORT_BIN2C(smbman_irx);
+IMPORT_BIN2C(udpfs_ministack_irx);
+
+IMPORT_BIN2C(udpfs_smap_irx);
 
 IMPORT_BIN2C(smsutils_irx);
 

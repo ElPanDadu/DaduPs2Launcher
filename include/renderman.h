@@ -73,6 +73,9 @@ void rmInit();
 /** Sets a new screen mode */
 int rmSetMode(int force);
 
+/** Returns nonzero if the active video mode is generating CRTC VBlank pulses */
+int rmIsModeReady(void);
+
 void rmEnd(void);
 
 /** Fills the parameters with the native screen width and height */
@@ -103,6 +106,12 @@ void rmDrawRectPrecise(int x1, int y1, int x2, int y2, u64 color);
 
 /** Queues a single color line to be rendered */
 void rmDrawLine(int x1, int y1, int x2, int y2, u64 color);
+
+/** Queues flat colored polygon primitives in virtual 640x480 space (quad vertex order: TL, TR, BL, BR) */
+void rmDrawTriangleColor(float x1, float y1, float x2, float y2, float x3, float y3, u64 color);
+void rmDrawQuadColor(float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4, u64 color);
+void rmDrawSkewedTexture(GSTEXTURE *txt, float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4,
+                         float u0, float v0, float u1, float v1, u64 color);
 
 /** Starts the frame - first to call every frame */
 void rmStartFrame(void);

@@ -28,6 +28,8 @@
 #include "include/supportbase.h"
 #include "include/bdmsupport.h"
 #include "include/ethsupport.h"
+#include "include/udpfssupport.h"
+#include "include/udpfs_config.h"
 #include "include/hddsupport.h"
 #include "include/appsupport.h"
 
@@ -89,6 +91,7 @@ static unsigned char shouldAppsUpdate;
 #define COVER_HTTP_HOST "ps2api.appdadz.com"
 #define COVER_HTTP_CONNECT_HOST "88.222.215.247"
 #define COVER_HTTP_PORT 80
+#define COVER_ART_FOLDER "ARTL"
 #define COVER_TEST_THREAD_STACK_SIZE (32 * 1024)
 #define COVER_DOWNLOAD_RETRIES 3
 #define COVER_RETRY_DELAY_US 250000
@@ -160,6 +163,7 @@ static int ps5IsMergedGameSupport(item_list_t *support);
 static opl_io_module_t *ps5GetMergedGameModule(void);
 static unsigned int ps5MergedSourceUpdateMask;
 static int ps5MergedHddUpdatePending;
+static int ps5MergedUdpfsUpdatePending;
 static int ps5MergedForceRebuildPending;
 
 // frame counter
@@ -402,22 +406,14 @@ int ps2_netmask[4];
 int ps2_gateway[4];
 int ps2_dns[4];
 int gETHOpMode; // See ETH_OP_MODES.
-int gPCShareAddressIsNetBIOS;
-int pc_ip[4];
-int gPCPort;
-char gPCShareNBAddress[17];
-char gPCShareName[32];
-char gPCUserName[32];
-char gPCPassword[32];
 int gNetworkStartup;
 int gHDDSpindown;
 int gBDMStartMode;
 int gHDDStartMode;
-int gETHStartMode;
+int gUDPFSStartMode;
 int gAPPStartMode;
 int bdmCacheSize;
 int hddCacheSize;
-int smbCacheSize;
 int gEnableILK;
 int gEnableMX4SIO;
 int gEnableBdmHDD;
@@ -431,6 +427,7 @@ int gPS5UISound = 1;
 int gPS5ShowCoverImages = 1;
 int gPS5ShowGamesLogo = 1;
 int gPS5SortMode = 1;
+int gPS5UiSkin = PS5_SKIN_PERSONA5;
 int gWideScreen;
 int gVMode; // 0 - Auto, 1 - PAL, 2 - NTSC
 int gXOff;
@@ -454,6 +451,13 @@ int showCfgPopup;
 #ifdef PADEMU
 int gEnablePadEmu;
 int gPadEmuSettings;
+int gPadEmuPortMode;
+int gPadRemapPreset;
+unsigned int gPadRemapLo = 0x76543210U;
+unsigned int gPadRemapHi = 0xFEDCBA98U;
+int gBtPairedValid;
+u8 gBtPairedAddr[6];
+u8 gBtPairedKey[16];
 int gPadMacroSource;
 int gPadMacroSettings;
 #endif
@@ -465,7 +469,7 @@ int gPS2Logo;
 int gDefaultDevice;
 int gEnableWrite;
 char gBDMPrefix[32];
-char gETHPrefix[32];
+char gUDPFSPrefix[32];
 int gRememberLastPlayed;
 int KeyPressedOnce;
 int gAutoStartLastPlayed;
@@ -549,7 +553,7 @@ static void itemInitSupport(item_list_t *support)
 
 static int isSelectedBdmHdd(int modeSelected)
 {
-    if (modeSelected >= BDM_MODE && modeSelected < ETH_MODE && list_support[modeSelected].support != NULL) {
+    if (modeSelected >= BDM_MODE && modeSelected < UDPFS_MODE && list_support[modeSelected].support != NULL) {
         bdm_device_data_t *bdmData = (bdm_device_data_t *)list_support[modeSelected].support->priv;
         return bdmData != NULL && bdmData->bdmDeviceType == BDM_TYPE_ATA;
     }
@@ -740,18 +744,18 @@ void initSupport(item_list_t *itemList, int mode, int force_reinit)
 
     // Set the start mode flag based on device type.
     int startMode = 0;
-    if (mode >= BDM_MODE && mode < ETH_MODE)
+    if (mode >= BDM_MODE && mode < UDPFS_MODE)
         startMode = gBDMStartMode;
-    else if (mode == ETH_MODE)
-        startMode = gETHStartMode;
+    else if (mode == UDPFS_MODE)
+        startMode = gUDPFSStartMode;
     else if (mode == HDD_MODE)
         startMode = gHDDStartMode;
     else if (mode == APP_MODE)
         startMode = gAPPStartMode;
 
-    if (gPS5Mode && mode == ETH_MODE && startMode != START_MODE_DISABLED) {
-        startMode = START_MODE_MANUAL;
-    } else if (gPS5Mode && startMode == START_MODE_DISABLED && !(mode == HDD_MODE && gEnableBdmHDD)) {
+    if (gPS5Mode && mode == UDPFS_MODE && startMode != START_MODE_DISABLED) {
+        startMode = START_MODE_AUTO;
+    } else if (gPS5Mode && startMode == START_MODE_DISABLED && mode != UDPFS_MODE && !(mode == HDD_MODE && gEnableBdmHDD)) {
         startMode = START_MODE_MANUAL;
     }
 
@@ -777,7 +781,7 @@ void initSupport(item_list_t *itemList, int mode, int force_reinit)
 static void initAllSupport(int force_reinit)
 {
     bdmEnumerateDevices();
-    initSupport(ethGetObject(0), ETH_MODE, force_reinit || (gNetworkStartup >= ERROR_ETH_SMB_CONN));
+    initSupport(udpfsGetObject(0), UDPFS_MODE, force_reinit);
     initSupport(hddGetObject(0), HDD_MODE, force_reinit);
     initSupport(appGetObject(0), APP_MODE, force_reinit);
 }
@@ -984,7 +988,7 @@ config_set_t *oplGetLegacyAppsInfo(char *name)
         listSupport = list_support[i].support;
         if ((listSupport != NULL) && (listSupport->enabled) && (listSupport->itemGetPrefix != NULL)) {
             char *prefix = listSupport->itemGetPrefix(listSupport);
-            snprintf(appsPath, sizeof(appsPath), "%sCFG%s%s.cfg", prefix, i == ETH_MODE ? "\\" : "/", name);
+            snprintf(appsPath, sizeof(appsPath), "%sCFG/%s.cfg", prefix, name);
 
             fd = openFile(appsPath, O_RDONLY);
             if (fd >= 0) {
@@ -1057,9 +1061,7 @@ static void updateMenuFromGameList(opl_io_module_t *mdl)
             if (!ps5IsMergedGameSupport(sourceSupport) || !sourceSupport->enabled)
                 continue;
 
-            if (sourceSupport->mode == ETH_MODE && sourceSupport->itemGetCount != NULL) {
-                sourceCount = sourceSupport->itemGetCount(sourceSupport);
-            } else if ((ps5MergedSourceUpdateMask & (1u << sourceSupport->mode)) != 0) {
+            if ((ps5MergedSourceUpdateMask & (1u << sourceSupport->mode)) != 0) {
                 sourceCount = sourceSupport->itemUpdate(sourceSupport);
             } else if (sourceSupport->itemGetCount != NULL) {
                 sourceCount = sourceSupport->itemGetCount(sourceSupport);
@@ -1093,7 +1095,7 @@ static void updateMenuFromGameList(opl_io_module_t *mdl)
                         gup->submenu.selected = 2;
                 }
 
-                if (gRememberLastPlayed && temp && strcmp(temp, sourceSupport->itemGetStartup(sourceSupport, i)) == 0)
+                if (gup->submenu.selected == 0 && gRememberLastPlayed && temp && strcmp(temp, sourceSupport->itemGetStartup(sourceSupport, i)) == 0)
                     gup->submenu.selected = 1;
 
                 guiDeferUpdate(gup);
@@ -1153,7 +1155,7 @@ void menuDeferredUpdate(void *data)
     if (!mod->support)
         return;
 
-    if (gPS5Mode && gPS5ActiveTab == 1 && mod->support->mode >= BDM_MODE && mod->support->mode < ETH_MODE)
+    if (gPS5Mode && gPS5ActiveTab == 1 && mod->support->mode >= BDM_MODE && mod->support->mode < UDPFS_MODE)
         return;
 
     if (gPS5Mode && ps5IsMergedGameSupport(mod->support)) {
@@ -1166,19 +1168,23 @@ void menuDeferredUpdate(void *data)
         if (mod != mergedMod) {
             if (mod->support->mode == HDD_MODE)
                 ps5MergedHddUpdatePending = 1;
+            else if (mod->support->mode == UDPFS_MODE)
+                ps5MergedUdpfsUpdatePending = 1;
             ioPutRequest(IO_MENU_UPDATE_DEFFERED, &mergedMod->support->mode);
             return;
         }
         if (mergedMod->support->mode == HDD_MODE)
             ps5MergedHddUpdatePending = 1;
+        else if (mergedMod->support->mode == UDPFS_MODE)
+            ps5MergedUdpfsUpdatePending = 1;
 
         ps5MergedSourceUpdateMask = 0;
         for (mode = BDM_MODE; mode <= HDD_MODE; mode++) {
             item_list_t *sourceSupport = list_support[mode].support;
 
-            if (mode == ETH_MODE)
-                continue;
             if (mode == HDD_MODE && !ps5MergedHddUpdatePending)
+                continue;
+            if (mode == UDPFS_MODE && !ps5MergedUdpfsUpdatePending)
                 continue;
 
             if (!ps5IsMergedGameSupport(sourceSupport) || !sourceSupport->enabled || sourceSupport->itemNeedsUpdate == NULL)
@@ -1196,6 +1202,7 @@ void menuDeferredUpdate(void *data)
             shouldAppsUpdate = 1;
         }
         ps5MergedHddUpdatePending = 0;
+        ps5MergedUdpfsUpdatePending = 0;
         ps5MergedForceRebuildPending = 0;
         return;
     }
@@ -1221,10 +1228,20 @@ static void menuUpdateHook()
 
     // schedule updates of all the list handlers
     if (gAutoRefresh) {
+        if (gPS5Mode && list_support[UDPFS_MODE].support != NULL &&
+            list_support[UDPFS_MODE].support->enabled &&
+            list_support[UDPFS_MODE].support->updateDelay > 0 &&
+            (frameCounter % list_support[UDPFS_MODE].support->updateDelay == 0)) {
+            opl_io_module_t *mergedMod = ps5GetMergedGameModule();
+            ps5MergedUdpfsUpdatePending = 1;
+            if (mergedMod != NULL)
+                ioPutRequest(IO_MENU_UPDATE_DEFFERED, &mergedMod->support->mode);
+        }
+
         for (i = 0; i < MODE_COUNT; i++) {
             opl_io_module_t *mergedMod;
 
-            if (gPS5Mode && gPS5ActiveTab == 1 && i >= BDM_MODE && i < ETH_MODE)
+            if (gPS5Mode && gPS5ActiveTab == 1 && i >= BDM_MODE && i < UDPFS_MODE)
                 continue;
             if (gPS5Mode && list_support[i].support != NULL && ps5IsMergedGameSupport(list_support[i].support)) {
                 mergedMod = ps5GetMergedGameModule();
@@ -1241,7 +1258,7 @@ static void menuUpdateHook()
         for (i = 0; i < MODE_COUNT; i++) {
             opl_io_module_t *mergedMod;
 
-            if (gPS5Mode && gPS5ActiveTab == 1 && i >= BDM_MODE && i < ETH_MODE)
+            if (gPS5Mode && gPS5ActiveTab == 1 && i >= BDM_MODE && i < UDPFS_MODE)
                 continue;
             if (gPS5Mode && list_support[i].support != NULL && ps5IsMergedGameSupport(list_support[i].support)) {
                 mergedMod = ps5GetMergedGameModule();
@@ -1348,7 +1365,7 @@ static void applyAutomaticInternalHDDMode(void)
         gEnableBdmHDD = 1;
         gHDDStartMode = START_MODE_DISABLED;
         gDefaultDevice = BDM_MODE;
-    } else if (gDefaultDevice >= ETH_MODE) {
+    } else if (gDefaultDevice >= UDPFS_MODE) {
         gDefaultDevice = BDM_MODE;
     }
 }
@@ -1433,6 +1450,10 @@ static void _loadConfig()
             configGetInt(configOPL, "ps5_show_cover_images", &gPS5ShowCoverImages);
             configGetInt(configOPL, "ps5_show_games_logo", &gPS5ShowGamesLogo);
             configGetInt(configOPL, "ps5_sort_mode", &gPS5SortMode);
+            if (configGetInt(configOPL, "ps5_ui_skin", &gPS5UiSkin)) {
+                if (gPS5UiSkin < 0 || gPS5UiSkin >= PS5_SKIN_COUNT)
+                    gPS5UiSkin = PS5_SKIN_PERSONA5;
+            }
 
             if (!(getKeyPressed(KEY_TRIANGLE) && getKeyPressed(KEY_CROSS))) {
                 configGetInt(configOPL, CONFIG_OPL_VMODE, &gVMode);
@@ -1448,7 +1469,6 @@ static void _loadConfig()
 
             configGetInt(configOPL, CONFIG_OPL_BDM_CACHE, &bdmCacheSize);
             configGetInt(configOPL, CONFIG_OPL_HDD_CACHE, &hddCacheSize);
-            configGetInt(configOPL, CONFIG_OPL_SMB_CACHE, &smbCacheSize);
 
             if (configGetStr(configOPL, CONFIG_OPL_THEME, &temp))
                 themeID = thmFindGuiID(temp);
@@ -1471,17 +1491,12 @@ static void _loadConfig()
             configGetInt(configOPL, CONFIG_OPL_ENABLE_WRITE, &gEnableWrite);
             configGetInt(configOPL, CONFIG_OPL_HDD_SPINDOWN, &gHDDSpindown);
             configGetStrCopy(configOPL, CONFIG_OPL_BDM_PREFIX, gBDMPrefix, sizeof(gBDMPrefix));
-            configGetStrCopy(configOPL, CONFIG_OPL_ETH_PREFIX, gETHPrefix, sizeof(gETHPrefix));
+            configGetStrCopy(configOPL, CONFIG_OPL_UDPFS_PREFIX, gUDPFSPrefix, sizeof(gUDPFSPrefix));
             configGetInt(configOPL, CONFIG_OPL_REMEMBER_LAST, &gRememberLastPlayed);
             configGetInt(configOPL, CONFIG_OPL_AUTOSTART_LAST, &gAutoStartLastPlayed);
             configGetInt(configOPL, CONFIG_OPL_BDM_MODE, &gBDMStartMode);
             configGetInt(configOPL, CONFIG_OPL_HDD_MODE, &gHDDStartMode);
-            if (configGetInt(configOPL, "ps5_smb_default_set", &value)) {
-                configGetInt(configOPL, CONFIG_OPL_ETH_MODE, &gETHStartMode);
-            } else {
-                gETHStartMode = START_MODE_DISABLED;
-                configSetInt(configOPL, "ps5_smb_default_set", 1);
-            }
+            configGetInt(configOPL, CONFIG_OPL_UDPFS_MODE, &gUDPFSStartMode);
             configGetInt(configOPL, CONFIG_OPL_APP_MODE, &gAPPStartMode);
             configGetInt(configOPL, CONFIG_OPL_ENABLE_ILINK, &gEnableILK);
             configGetInt(configOPL, CONFIG_OPL_ENABLE_MX4SIO, &gEnableMX4SIO);
@@ -1497,6 +1512,37 @@ static void _loadConfig()
                 gEnableSFX = 1;
                 gEnableBootSND = 1;
             }
+#ifdef PADEMU
+            {
+                const char *btAddrStr = NULL;
+                const char *btKeyStr = NULL;
+                gBtPairedValid = 0;
+                memset(gBtPairedAddr, 0, sizeof(gBtPairedAddr));
+                memset(gBtPairedKey, 0, sizeof(gBtPairedKey));
+                if (configGetStr(configOPL, CONFIG_OPL_BT_PAIRED_ADDR, &btAddrStr) &&
+                    configGetStr(configOPL, CONFIG_OPL_BT_PAIRED_KEY, &btKeyStr) &&
+                    btAddrStr != NULL && btKeyStr != NULL && strlen(btKeyStr) >= 32) {
+                    unsigned int a[6];
+                    if (sscanf(btAddrStr, "%02X:%02X:%02X:%02X:%02X:%02X", &a[0], &a[1], &a[2], &a[3], &a[4], &a[5]) == 6) {
+                        int bi, ok = 1;
+                        for (bi = 0; bi < 6; bi++)
+                            gBtPairedAddr[bi] = (u8)a[bi];
+                        for (bi = 0; bi < 16; bi++) {
+                            unsigned int kv = 0;
+                            if (sscanf(btKeyStr + (bi * 2), "%02X", &kv) != 1) {
+                                ok = 0;
+                                break;
+                            }
+                            gBtPairedKey[bi] = (u8)kv;
+                        }
+                        if (ok) {
+                            gBtPairedValid = 1;
+                            ds34bt_set_paired_key(1, gBtPairedAddr, gBtPairedKey);
+                        }
+                    }
+                }
+            }
+#endif
         }
     }
 
@@ -1511,17 +1557,6 @@ static void _loadConfig()
             configGetInt(configNet, CONFIG_NET_ETH_LINKM, &gETHOpMode);
 
             configGetInt(configNet, CONFIG_NET_PS2_DHCP, &ps2_ip_use_dhcp);
-            configGetInt(configNet, CONFIG_NET_SMB_NBNS, &gPCShareAddressIsNetBIOS);
-            configGetStrCopy(configNet, CONFIG_NET_SMB_NB_ADDR, gPCShareNBAddress, sizeof(gPCShareNBAddress));
-
-            if (configGetStr(configNet, CONFIG_NET_SMB_IP_ADDR, &temp))
-                sscanf(temp, "%d.%d.%d.%d", &pc_ip[0], &pc_ip[1], &pc_ip[2], &pc_ip[3]);
-
-            configGetInt(configNet, CONFIG_NET_SMB_PORT, &gPCPort);
-
-            configGetStrCopy(configNet, CONFIG_NET_SMB_SHARE, gPCShareName, sizeof(gPCShareName));
-            configGetStrCopy(configNet, CONFIG_NET_SMB_USER, gPCUserName, sizeof(gPCUserName));
-            configGetStrCopy(configNet, CONFIG_NET_SMB_PASSW, gPCPassword, sizeof(gPCPassword));
 
             if (configGetStr(configNet, CONFIG_NET_PS2_IP, &temp))
                 sscanf(temp, "%d.%d.%d.%d", &ps2_ip[0], &ps2_ip[1], &ps2_ip[2], &ps2_ip[3]);
@@ -1628,6 +1663,7 @@ static void _saveConfig()
         configSetInt(configOPL, "ps5_show_cover_images", gPS5ShowCoverImages);
         configSetInt(configOPL, "ps5_show_games_logo", gPS5ShowGamesLogo);
         configSetInt(configOPL, "ps5_sort_mode", gPS5SortMode);
+        configSetInt(configOPL, "ps5_ui_skin", gPS5UiSkin);
         configSetInt(configOPL, CONFIG_OPL_VMODE, gVMode);
         configSetInt(configOPL, CONFIG_OPL_XOFF, gXOff);
         configSetInt(configOPL, CONFIG_OPL_YOFF, gYOff);
@@ -1642,17 +1678,15 @@ static void _saveConfig()
         configSetInt(configOPL, CONFIG_OPL_ENABLE_WRITE, gEnableWrite);
         configSetInt(configOPL, CONFIG_OPL_HDD_SPINDOWN, gHDDSpindown);
         configSetStr(configOPL, CONFIG_OPL_BDM_PREFIX, gBDMPrefix);
-        configSetStr(configOPL, CONFIG_OPL_ETH_PREFIX, gETHPrefix);
+        configSetStr(configOPL, CONFIG_OPL_UDPFS_PREFIX, gUDPFSPrefix);
         configSetInt(configOPL, CONFIG_OPL_REMEMBER_LAST, gRememberLastPlayed);
         configSetInt(configOPL, CONFIG_OPL_AUTOSTART_LAST, gAutoStartLastPlayed);
         configSetInt(configOPL, CONFIG_OPL_BDM_MODE, gBDMStartMode);
         configSetInt(configOPL, CONFIG_OPL_HDD_MODE, gHDDStartMode);
-        configSetInt(configOPL, CONFIG_OPL_ETH_MODE, gETHStartMode);
-        configSetInt(configOPL, "ps5_smb_default_set", 1);
+        configSetInt(configOPL, CONFIG_OPL_UDPFS_MODE, gUDPFSStartMode);
         configSetInt(configOPL, CONFIG_OPL_APP_MODE, gAPPStartMode);
         configSetInt(configOPL, CONFIG_OPL_BDM_CACHE, bdmCacheSize);
         configSetInt(configOPL, CONFIG_OPL_HDD_CACHE, hddCacheSize);
-        configSetInt(configOPL, CONFIG_OPL_SMB_CACHE, smbCacheSize);
         configSetInt(configOPL, CONFIG_OPL_ENABLE_ILINK, gEnableILK);
         configSetInt(configOPL, CONFIG_OPL_ENABLE_MX4SIO, gEnableMX4SIO);
         configSetInt(configOPL, CONFIG_OPL_ENABLE_BDMHDD, gEnableBdmHDD);
@@ -1667,6 +1701,24 @@ static void _saveConfig()
         configSetInt(configOPL, CONFIG_OPL_YSENSITIVITY, gYSensitivity);
 
         configSetInt(configOPL, CONFIG_OPL_SWAP_SEL_BUTTON, gSelectButton == KEY_CIRCLE ? 0 : 1);
+#ifdef PADEMU
+        if (gBtPairedValid) {
+            char addrBuf[24];
+            char keyBuf[40];
+            int bi;
+            snprintf(addrBuf, sizeof(addrBuf), "%02X:%02X:%02X:%02X:%02X:%02X",
+                     gBtPairedAddr[0], gBtPairedAddr[1], gBtPairedAddr[2],
+                     gBtPairedAddr[3], gBtPairedAddr[4], gBtPairedAddr[5]);
+            for (bi = 0; bi < 16; bi++)
+                snprintf(keyBuf + (bi * 2), 3, "%02X", gBtPairedKey[bi]);
+            keyBuf[32] = '\0';
+            configSetStr(configOPL, CONFIG_OPL_BT_PAIRED_ADDR, addrBuf);
+            configSetStr(configOPL, CONFIG_OPL_BT_PAIRED_KEY, keyBuf);
+        } else {
+            configRemoveKey(configOPL, CONFIG_OPL_BT_PAIRED_ADDR);
+            configRemoveKey(configOPL, CONFIG_OPL_BT_PAIRED_KEY);
+        }
+#endif
     }
 
     if (lscstatus & CONFIG_NETWORK) {
@@ -1683,14 +1735,6 @@ static void _saveConfig()
 
         configSetInt(configNet, CONFIG_NET_ETH_LINKM, gETHOpMode);
         configSetInt(configNet, CONFIG_NET_PS2_DHCP, ps2_ip_use_dhcp);
-        configSetInt(configNet, CONFIG_NET_SMB_NBNS, gPCShareAddressIsNetBIOS);
-        configSetStr(configNet, CONFIG_NET_SMB_NB_ADDR, gPCShareNBAddress);
-        snprintf(temp, sizeof(temp), "%d.%d.%d.%d", pc_ip[0], pc_ip[1], pc_ip[2], pc_ip[3]);
-        configSetStr(configNet, CONFIG_NET_SMB_IP_ADDR, temp);
-        configSetInt(configNet, CONFIG_NET_SMB_PORT, gPCPort);
-        configSetStr(configNet, CONFIG_NET_SMB_SHARE, gPCShareName);
-        configSetStr(configNet, CONFIG_NET_SMB_USER, gPCUserName);
-        configSetStr(configNet, CONFIG_NET_SMB_PASSW, gPCPassword);
     }
 
     char *path = configGetDir();
@@ -1831,7 +1875,7 @@ static void compatUpdate(item_list_t *support, unsigned char mode, config_set_t 
         case BDM_MODE:
             device = 3;
             break;
-        case ETH_MODE:
+        case UDPFS_MODE:
             mode |= COMPAT_UPD_MODE_MTIME_GMT;
             device = 2;
             break;
@@ -2056,7 +2100,7 @@ static int coverIsLocalGameSupport(item_list_t *support)
     if (support->mode >= BDM_MODE && support->mode <= BDM_MODE4)
         return support->priv != NULL;
 
-    return support->mode == HDD_MODE || support->mode == ETH_MODE;
+    return support->mode == HDD_MODE || support->mode == UDPFS_MODE;
 }
 
 static int ps5IsMergedGameSupport(item_list_t *support)
@@ -2064,7 +2108,7 @@ static int ps5IsMergedGameSupport(item_list_t *support)
     if (coverIsLocalGameSupport(support))
         return 1;
 
-    return support != NULL && support->enabled && support->mode == ETH_MODE;
+    return support != NULL && support->enabled && support->mode == UDPFS_MODE;
 }
 
 static opl_io_module_t *ps5GetMergedGameModule(void)
@@ -2079,18 +2123,48 @@ static opl_io_module_t *ps5GetMergedGameModule(void)
     if (list_support[HDD_MODE].support != NULL && list_support[HDD_MODE].support->enabled)
         return &list_support[HDD_MODE];
 
-    if (list_support[ETH_MODE].support != NULL && list_support[ETH_MODE].support->enabled)
-        return &list_support[ETH_MODE];
+    if (list_support[UDPFS_MODE].support != NULL && list_support[UDPFS_MODE].support->enabled)
+        return &list_support[UDPFS_MODE];
 
     return NULL;
+}
+
+void oplEnsureUdpfsSupportRegistered(int enabled)
+{
+    opl_io_module_t *mod = &list_support[UDPFS_MODE];
+    item_list_t *udpfs = udpfsGetObject(0);
+
+    if (udpfs == NULL)
+        return;
+
+    if (enabled) {
+        if (mod->support == NULL) {
+            mod->support = udpfs;
+            mod->support->owner = mod;
+            initMenuForListSupport(mod);
+        }
+        mod->support->enabled = 1;
+        mod->menuItem.visible = 1;
+        moduleUpdateMenuInternal(mod, 0, 0);
+    } else if (mod->support != NULL) {
+        mod->support->enabled = 0;
+        mod->menuItem.visible = 0;
+        clearMenuGameList(mod);
+    }
 }
 
 void oplRefreshMergedGameList(void)
 {
     int mode;
-    opl_io_module_t *mergedMod = ps5GetMergedGameModule();
+    opl_io_module_t *mergedMod;
+
+    if (gUDPFSStartMode != START_MODE_DISABLED || udpfsIsConnected())
+        oplEnsureUdpfsSupportRegistered(1);
+
+    mergedMod = ps5GetMergedGameModule();
 
     ps5MergedHddUpdatePending = 1;
+    ps5MergedUdpfsUpdatePending = 1;
     ps5MergedForceRebuildPending = 1;
 
     for (mode = 0; mode < MODE_COUNT; mode++) {
@@ -2126,11 +2200,6 @@ static void coverNormalizePrefix(const char *prefix, char *out, int outSize)
         out[len - 1] = '\0';
 }
 
-static int coverIsSmbPrefix(const char *prefix)
-{
-    return prefix != NULL && !strncmp(prefix, "smb", 3);
-}
-
 static void coverBuildFolderPath(char *path, int pathSize, const char *prefix, const char *folder)
 {
     char cleanPrefix[64];
@@ -2142,14 +2211,7 @@ static void coverBuildFolderPath(char *path, int pathSize, const char *prefix, c
         cleanPrefix[--len] = '\0';
     }
 
-    if (coverIsSmbPrefix(cleanPrefix)) {
-        if (len > 0 && cleanPrefix[len - 1] == ':')
-            snprintf(path, pathSize, "%s%s", cleanPrefix, folder);
-        else
-            snprintf(path, pathSize, "%s\\%s", cleanPrefix, folder);
-    } else {
-        snprintf(path, pathSize, "%s/%s", cleanPrefix, folder);
-    }
+    snprintf(path, pathSize, "%s/%s", cleanPrefix, folder);
 }
 
 static void coverBuildAssetPath(char *path, int pathSize, const char *prefix, const char *folder, const char *startup, const char *suffix, const char *ext)
@@ -2157,10 +2219,7 @@ static void coverBuildAssetPath(char *path, int pathSize, const char *prefix, co
     char folderPath[128];
 
     coverBuildFolderPath(folderPath, sizeof(folderPath), prefix, folder);
-    if (coverIsSmbPrefix(folderPath))
-        snprintf(path, pathSize, "%s\\%s_%s.%s", folderPath, startup, suffix, ext);
-    else
-        snprintf(path, pathSize, "%s/%s_%s.%s", folderPath, startup, suffix, ext);
+    snprintf(path, pathSize, "%s/%s_%s.%s", folderPath, startup, suffix, ext);
 }
 
 static int coverFileExists(const char *path)
@@ -2284,13 +2343,40 @@ static void coverSetShortTitle(const char *title)
     }
 }
 
-static int coverDownloadImageToDisk(const char *url, const char *prefix, const char *folder, const char *startup, const char *suffix, int chunkSize, int useDns, int fullGet)
+static int coverUrlIsJpeg(const char *url)
+{
+    const char *ext;
+
+    if (url == NULL)
+        return 0;
+
+    ext = strrchr(url, '.');
+    return ext != NULL && (!strcasecmp(ext, ".jpg") || !strcasecmp(ext, ".jpeg"));
+}
+
+static int coverBufferMatchesImageSig(const char *buffer, unsigned int length, int expectJpeg)
 {
     static const unsigned char pngSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+
+    if (buffer == NULL)
+        return 0;
+
+    if (expectJpeg)
+        return length >= 2 && (unsigned char)buffer[0] == 0xFF && (unsigned char)buffer[1] == 0xD8;
+
+    return length >= sizeof(pngSig) && memcmp(buffer, pngSig, sizeof(pngSig)) == 0;
+}
+
+static int coverDownloadImageToDisk(const char *url, const char *prefix, const char *folder, const char *startup, const char *suffix, int chunkSize, int useDns, int fullGet)
+{
     char host[HTTP_CLIENT_SERVER_NAME_MAX];
     char uri[HTTP_CLIENT_URI_MAX];
     char connectHost[HTTP_CLIENT_SERVER_NAME_MAX];
     char path[256];
+    char altPath[256];
+    int expectJpeg = coverUrlIsJpeg(url);
+    const char *saveExt = expectJpeg ? "jpg" : "png";
+    const char *altExt = expectJpeg ? "png" : "jpg";
     char *buffer;
     u32 offset;
     u16 length;
@@ -2325,7 +2411,7 @@ static int coverDownloadImageToDisk(const char *url, const char *prefix, const c
         return -EIO;
     }
 
-    coverBuildAssetPath(path, sizeof(path), prefix, folder, startup, suffix, "png");
+    coverBuildAssetPath(path, sizeof(path), prefix, folder, startup, suffix, saveExt);
     coverDebugLog("COVERSAVE begin host='%s' uri='%s' path='%s'", host, uri, path);
 
     buffer = memalign(64, chunkSize);
@@ -2417,8 +2503,8 @@ static int coverDownloadImageToDisk(const char *url, const char *prefix, const c
             break;
         }
         if (fullGet && result == 200 && length > 0) {
-            if (length < sizeof(pngSig) || memcmp(buffer, pngSig, sizeof(pngSig)) != 0) {
-                coverDebugLog("COVERSAVE invalid full png sig len=%u first=%02x%02x%02x%02x", length, length > 0 ? (unsigned char)buffer[0] : 0, length > 1 ? (unsigned char)buffer[1] : 0, length > 2 ? (unsigned char)buffer[2] : 0, length > 3 ? (unsigned char)buffer[3] : 0);
+            if (!coverBufferMatchesImageSig(buffer, length, expectJpeg)) {
+                coverDebugLog("COVERSAVE invalid full img sig len=%u first=%02x%02x%02x%02x", length, length > 0 ? (unsigned char)buffer[0] : 0, length > 1 ? (unsigned char)buffer[1] : 0, length > 2 ? (unsigned char)buffer[2] : 0, length > 3 ? (unsigned char)buffer[3] : 0);
                 result = (length > 0 && buffer[0] == '<') ? -ENOENT : -EIO;
                 break;
             }
@@ -2439,8 +2525,8 @@ static int coverDownloadImageToDisk(const char *url, const char *prefix, const c
             result = result < 0 ? result : -EIO;
             break;
         }
-        if (offset == 0 && (length < sizeof(pngSig) || memcmp(buffer, pngSig, sizeof(pngSig)) != 0)) {
-            coverDebugLog("COVERSAVE invalid png sig len=%u first=%02x%02x%02x%02x", length, length > 0 ? (unsigned char)buffer[0] : 0, length > 1 ? (unsigned char)buffer[1] : 0, length > 2 ? (unsigned char)buffer[2] : 0, length > 3 ? (unsigned char)buffer[3] : 0);
+        if (offset == 0 && !coverBufferMatchesImageSig(buffer, length, expectJpeg)) {
+            coverDebugLog("COVERSAVE invalid img sig len=%u first=%02x%02x%02x%02x", length, length > 0 ? (unsigned char)buffer[0] : 0, length > 1 ? (unsigned char)buffer[1] : 0, length > 2 ? (unsigned char)buffer[2] : 0, length > 3 ? (unsigned char)buffer[3] : 0);
             result = (length > 0 && buffer[0] == '<') ? -ENOENT : -EIO;
             break;
         }
@@ -2467,6 +2553,8 @@ static int coverDownloadImageToDisk(const char *url, const char *prefix, const c
     free(buffer);
 
     if (result == 0 && offset > 1024) {
+        coverBuildAssetPath(altPath, sizeof(altPath), prefix, folder, startup, suffix, altExt);
+        remove(altPath);
         coverDebugLog("COVERSAVE success bytes=%lu path='%s'", offset, path);
         oplMarkGameCoverStatsDirty();
     } else {
@@ -2526,7 +2614,7 @@ static int coverGameNeedsDownload(item_list_t *support, int id)
     if (startup == NULL || startup[0] == '\0')
         return 0;
 
-    return !(coverHasAsset(prefix, "ART", startup, "COV") && coverHasAsset(prefix, "LOGO", startup, "LOGO"));
+    return !(coverHasAsset(prefix, COVER_ART_FOLDER, startup, "COV") && coverHasAsset(prefix, "LOGO", startup, "LOGO"));
 }
 
 void oplMarkGameCoverStatsDirty(void)
@@ -2635,8 +2723,24 @@ static void oplDownloadMissingGameCovers(void)
     }
 
     snprintf(gPS5CoverDownloadUrl, sizeof(gPS5CoverDownloadUrl), "Preparing Network...");
+    if (udpfsIsNicClaimed()) {
+        gPS5CoverDownloadPercent = 100;
+        gPS5CoverDownloadStatus = PS5_COVER_DOWNLOAD_FAIL;
+        snprintf(gPS5CoverDownloadTitle, sizeof(gPS5CoverDownloadTitle), "Download Covers");
+        snprintf(gPS5CoverDownloadUrl, sizeof(gPS5CoverDownloadUrl),
+                 "Ethernet is in use by UDPFS.\nDisable UDPFS and reboot to download via HTTP\n(or use PS2IsoManager on PC).");
+        return;
+    }
     {
         int netInitResult = ethLoadInitModules();
+        if (netInitResult == ERROR_ETH_UDPFS_CONFLICT) {
+            gPS5CoverDownloadPercent = 100;
+            gPS5CoverDownloadStatus = PS5_COVER_DOWNLOAD_FAIL;
+            snprintf(gPS5CoverDownloadTitle, sizeof(gPS5CoverDownloadTitle), "Download Covers");
+            snprintf(gPS5CoverDownloadUrl, sizeof(gPS5CoverDownloadUrl),
+                     "Ethernet is in use by UDPFS.\nDisable UDPFS and reboot to download via HTTP\n(or use PS2IsoManager on PC).");
+            return;
+        }
         if (netInitResult != 0 && !ethHasUsableConfig()) {
             gPS5CoverDownloadPercent = 100;
             gPS5CoverDownloadStatus = PS5_COVER_DOWNLOAD_FAIL;
@@ -2674,7 +2778,7 @@ static void oplDownloadMissingGameCovers(void)
 
             prefix = support->itemGetPrefix != NULL ? support->itemGetPrefix(support) : NULL;
             {
-                int needArt = (gPS5CoverDownloadMode == PS5_COVER_DOWNLOAD_FULL) || !coverHasAsset(prefix, "ART", startup, "COV");
+                int needArt = (gPS5CoverDownloadMode == PS5_COVER_DOWNLOAD_FULL) || !coverHasAsset(prefix, COVER_ART_FOLDER, startup, "COV");
                 int needLogo = (gPS5CoverDownloadMode == PS5_COVER_DOWNLOAD_FULL) || !coverHasAsset(prefix, "LOGO", startup, "LOGO");
 
                 if (!needArt && !needLogo)
@@ -2695,19 +2799,23 @@ static void oplDownloadMissingGameCovers(void)
                 return;
             }
 
-            snprintf(artUrl, sizeof(artUrl), "http://%s/art/%s_COV.png", COVER_HTTP_HOST, startup);
+            snprintf(artUrl, sizeof(artUrl), "http://%s/art/%s_COV.jpg", COVER_HTTP_HOST, startup);
             snprintf(logoUrl, sizeof(logoUrl), "http://%s/logo/%s_LOGO.png", COVER_HTTP_HOST, startup);
 
-            if (gPS5CoverDownloadMode == PS5_COVER_DOWNLOAD_FULL || !coverHasAsset(prefix, "ART", startup, "COV")) {
+            if (gPS5CoverDownloadMode == PS5_COVER_DOWNLOAD_FULL || !coverHasAsset(prefix, COVER_ART_FOLDER, startup, "COV")) {
                 snprintf(gPS5CoverDownloadUrl, sizeof(gPS5CoverDownloadUrl), "Downloading...");
-                artResult = coverDownloadImageToDiskRetry(artUrl, prefix, "ART", startup, "COV");
+                artResult = coverDownloadImageToDiskRetry(artUrl, prefix, COVER_ART_FOLDER, startup, "COV");
+                if (artResult == -ENOENT && !gPS5CoverDownloadCancel) {
+                    snprintf(artUrl, sizeof(artUrl), "http://%s/art/%s_COV.png", COVER_HTTP_HOST, startup);
+                    artResult = coverDownloadImageToDiskRetry(artUrl, prefix, COVER_ART_FOLDER, startup, "COV");
+                }
                 if (artResult == -ECANCELED || gPS5CoverDownloadCancel) {
                     gPS5CoverDownloadStatus = PS5_COVER_DOWNLOAD_CANCELLED;
                     snprintf(gPS5CoverDownloadUrl, sizeof(gPS5CoverDownloadUrl), "Download cancelled");
                     return;
                 }
 
-                if (artResult < 0 || !coverHasAsset(prefix, "ART", startup, "COV")) {
+                if (artResult < 0 || !coverHasAsset(prefix, COVER_ART_FOLDER, startup, "COV")) {
                     gPS5CoverDownloadFailures++;
                     saveFailed++;
                     lastErrorCode = artResult;
@@ -2726,7 +2834,7 @@ static void oplDownloadMissingGameCovers(void)
                 }
             }
 
-            if (coverHasAsset(prefix, "ART", startup, "COV")) {
+            if (coverHasAsset(prefix, COVER_ART_FOLDER, startup, "COV")) {
                 downloaded++;
                 snprintf(gPS5CoverDownloadUrl, sizeof(gPS5CoverDownloadUrl), "Image Saved...");
             }
@@ -2746,7 +2854,7 @@ static void oplDownloadMissingGameCovers(void)
             snprintf(gPS5CoverDownloadUrl, sizeof(gPS5CoverDownloadUrl), "No covers downloaded\nError code: %d", lastErrorCode);
     }
     else if (saveFailed > 0)
-        snprintf(gPS5CoverDownloadUrl, sizeof(gPS5CoverDownloadUrl), "%d/%d covers downloaded\n%d covers are not available. Request them on Instagram @irfanmatheena",
+        snprintf(gPS5CoverDownloadUrl, sizeof(gPS5CoverDownloadUrl), "%d/%d covers downloaded\n%d covers are not available. - ElPanDadu",
             downloaded, queued, saveFailed);
     else
         snprintf(gPS5CoverDownloadUrl, sizeof(gPS5CoverDownloadUrl), "%d/%d covers downloaded", downloaded, queued);
@@ -2964,7 +3072,7 @@ static void moduleCleanup(opl_io_module_t *mod, int exception, int modeSelected,
 
     // Shutdown if not required anymore.
     if ((mod->support->mode != modeSelected) && (modeSelected != IO_MODE_SELECTED_ALL)) {
-        if ((modeSelected >= BDM_MODE && modeSelected < ETH_MODE) && (mod->support->mode >= BDM_MODE && mod->support->mode < ETH_MODE)) {
+        if ((modeSelected >= BDM_MODE && modeSelected < UDPFS_MODE) && (mod->support->mode >= BDM_MODE && mod->support->mode < UDPFS_MODE)) {
             if (mod->support->itemCleanUp)
                 mod->support->itemCleanUp(mod->support, exception);
         } else if (mod->support->mode == HDD_MODE && selectedBdmHdd) {
@@ -3036,36 +3144,25 @@ static void setDefaults(void)
 
     bdmCacheSize = 16;
     hddCacheSize = 8;
-    smbCacheSize = 16;
 
     ps2_ip_use_dhcp = 1;
     gETHOpMode = ETH_OP_MODE_AUTO;
-    gPCShareAddressIsNetBIOS = 0;
-    gPCShareNBAddress[0] = '\0';
-    ps2_ip[0] = 192;
-    ps2_ip[1] = 168;
-    ps2_ip[2] = 0;
-    ps2_ip[3] = 10;
+    ps2_ip[0] = UDPFS_DEFAULT_IP_0;
+    ps2_ip[1] = UDPFS_DEFAULT_IP_1;
+    ps2_ip[2] = UDPFS_DEFAULT_IP_2;
+    ps2_ip[3] = UDPFS_DEFAULT_IP_3;
     ps2_netmask[0] = 255;
     ps2_netmask[1] = 255;
     ps2_netmask[2] = 255;
     ps2_netmask[3] = 0;
     ps2_gateway[0] = 192;
     ps2_gateway[1] = 168;
-    ps2_gateway[2] = 0;
+    ps2_gateway[2] = 1;
     ps2_gateway[3] = 1;
-    pc_ip[0] = 192;
-    pc_ip[1] = 168;
-    pc_ip[2] = 0;
-    pc_ip[3] = 2;
     ps2_dns[0] = 192;
     ps2_dns[1] = 168;
-    ps2_dns[2] = 0;
+    ps2_dns[2] = 1;
     ps2_dns[3] = 1;
-    gPCPort = 445;
-    gPCShareName[0] = '\0';
-    gPCUserName[0] = '\0';
-    gPCPassword[0] = '\0';
     gNetworkStartup = ERROR_ETH_NOT_STARTED;
     gHDDSpindown = 20;
     gScrollSpeed = 1;
@@ -3081,7 +3178,7 @@ static void setDefaults(void)
     gAutoStartLastPlayed = 9;
     gSelectButton = KEY_CIRCLE; // Default to Japan.
     gBDMPrefix[0] = '\0';
-    gETHPrefix[0] = '\0';
+    gUDPFSPrefix[0] = '\0';
     gEnableNotifications = 0;
     gEnableArt = 0;
     gWideScreen = 0;
@@ -3097,7 +3194,7 @@ static void setDefaults(void)
 
     gBDMStartMode = START_MODE_AUTO;
     gHDDStartMode = START_MODE_AUTO;
-    gETHStartMode = START_MODE_DISABLED;
+    gUDPFSStartMode = START_MODE_DISABLED;
     gAPPStartMode = START_MODE_AUTO;
 
     gEnableILK = 0;

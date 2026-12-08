@@ -61,20 +61,14 @@ int sceAtaDmaTransfer(unsigned int unit, void *buf, unsigned int lba, unsigned i
 
 #endif
 
-/* SMB Transfer Imports */
-#ifdef SMB_DRIVER
+/* UDPFS Transfer Imports */
+#ifdef UDPFS_DRIVER
 
-int smb_OpenAndX(char *filename, u16 *FID, int Write);
-#define I_smb_OpenAndX DECLARE_IMPORT(6, smb_OpenAndX)
+int udpfs_vmc_read(int handle, unsigned int offset, unsigned int size, unsigned char *buffer);
+#define I_udpfs_vmc_read DECLARE_IMPORT(6, udpfs_vmc_read)
 
-int smb_ReadFile(u16 FID, u32 offsetlow, u32 offsethigh, void *readbuf, int nbytes);
-#define I_smb_ReadFile DECLARE_IMPORT(7, smb_ReadFile)
-
-int smb_WriteFile(u16 FID, u32 offsetlow, u32 offsethigh, void *writebuf, int nbytes);
-#define I_smb_WriteFile DECLARE_IMPORT(8, smb_WriteFile)
-
-int smb_Close(int FID);
-#define I_smb_Close DECLARE_IMPORT(9, smb_Close)
+int udpfs_vmc_write(int handle, unsigned int offset, unsigned int size, const unsigned char *buffer);
+#define I_udpfs_vmc_write DECLARE_IMPORT(7, udpfs_vmc_write)
 
 #endif
 

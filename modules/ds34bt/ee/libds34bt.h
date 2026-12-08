@@ -19,6 +19,22 @@ typedef struct
     u16 rev;
 } __attribute__((packed)) hci_information_t;
 
+#define DS34BT_MAX_SCAN_RESULTS 6
+
+typedef struct
+{
+    u8 bdaddr[6];
+    u8 cod[3];
+    char name[23];
+} __attribute__((packed)) bt_scan_entry_t;
+
+typedef struct
+{
+    u8 scanning;
+    u8 count;
+    bt_scan_entry_t entries[DS34BT_MAX_SCAN_RESULTS];
+} __attribute__((packed)) bt_scan_results_t;
+
 int ds34bt_init();
 int ds34bt_deinit();
 int ds34bt_reinit_ports(u8 ports);
@@ -31,3 +47,8 @@ int ds34bt_get_data(int port, u8 *data);
 int ds34bt_reset();
 int ds34bt_get_version(hci_information_t *info);
 int ds34bt_get_features(u8 *info);
+int ds34bt_start_scan(void);
+int ds34bt_get_scan_results(bt_scan_results_t *out);
+int ds34bt_connect_addr(const u8 *bdaddr);
+int ds34bt_get_paired_key(u8 *bdaddr, u8 *key);
+int ds34bt_set_paired_key(int valid, const u8 *bdaddr, const u8 *key);

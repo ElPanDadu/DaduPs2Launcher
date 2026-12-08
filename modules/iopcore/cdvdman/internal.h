@@ -3,8 +3,6 @@
 #define __CDVDMAN_INTERNAL__
 
 #include "dev9.h"
-#include "oplsmb.h"
-#include "smb.h"
 #include "atad.h"
 #include "ioplib_util.h"
 #include "cdvdman_opl.h"
@@ -42,9 +40,9 @@
 #ifdef HDD_DRIVER
 #define CDVDMAN_SETTINGS_TYPE                    cdvdman_settings_hdd
 #define CDVDMAN_SETTINGS_DEFAULT_DEVICE_SETTINGS CDVDMAN_SETTINGS_DEFAULT_HDD,
-#elif SMB_DRIVER
-#define CDVDMAN_SETTINGS_TYPE                    cdvdman_settings_smb
-#define CDVDMAN_SETTINGS_DEFAULT_DEVICE_SETTINGS CDVDMAN_SETTINGS_DEFAULT_SMB,
+#elif UDPFS_DRIVER
+#define CDVDMAN_SETTINGS_TYPE                    cdvdman_settings_udpfs
+#define CDVDMAN_SETTINGS_DEFAULT_DEVICE_SETTINGS CDVDMAN_SETTINGS_DEFAULT_UDPFS,
 #elif BDM_DRIVER
 #define CDVDMAN_SETTINGS_TYPE cdvdman_settings_bdm
 #define CDVDMAN_SETTINGS_DEFAULT_DEVICE_SETTINGS
@@ -109,6 +107,7 @@ extern void cdvdman_init(void);
 extern void cdvdman_fs_init(void);
 extern void cdvdman_searchfile_init(void);
 extern void cdvdman_initdev(void);
+extern void cdvdman_usb_host_stop(void);
 
 extern struct CDVDMAN_SETTINGS_TYPE cdvdman_settings;
 

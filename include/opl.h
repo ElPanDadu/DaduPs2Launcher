@@ -34,7 +34,6 @@
 #include <smod.h>
 #include <smem.h>
 #include <debug.h>
-#include <ps2smb.h>
 #include "config.h"
 
 #include "include/hddsupport.h"
@@ -101,14 +100,6 @@ extern int ps2_netmask[4];
 extern int ps2_gateway[4];
 extern int ps2_dns[4];
 extern int gETHOpMode; // See ETH_OP_MODES.
-extern int gPCShareAddressIsNetBIOS;
-extern int pc_ip[4];
-extern int gPCPort;
-// Please keep these string lengths in-sync with the limits within CDVDMAN.
-extern char gPCShareNBAddress[17];
-extern char gPCShareName[32];
-extern char gPCUserName[32];
-extern char gPCPassword[32];
 
 //// Settings
 
@@ -118,11 +109,10 @@ extern int gHDDSpindown;
 /// Refer to enum START_MODE within iosupport.h
 extern int gBDMStartMode;
 extern int gHDDStartMode;
-extern int gETHStartMode;
+extern int gUDPFSStartMode;
 extern int gAPPStartMode;
 extern int bdmCacheSize;
 extern int hddCacheSize;
-extern int smbCacheSize;
 
 extern int gEnableILK;
 extern int gEnableMX4SIO;
@@ -132,7 +122,14 @@ extern int gAutosort;
 extern int gAutoRefresh;
 extern int gEnableNotifications;
 extern int gEnableArt;
+enum {
+    PS5_SKIN_CLASSIC = 0,
+    PS5_SKIN_PERSONA5 = 1,
+    PS5_SKIN_COUNT
+};
+
 extern int gPS5Mode;
+extern int gPS5UiSkin;
 extern int gPS5UISound;
 extern int gWideScreen;
 extern int gVMode; // 0 - Auto, 1 - PAL, 2 - NTSC
@@ -174,6 +171,13 @@ extern int showCfgPopup;
 #ifdef PADEMU
 extern int gEnablePadEmu;
 extern int gPadEmuSettings;
+extern int gPadEmuPortMode;
+extern int gPadRemapPreset;
+extern unsigned int gPadRemapLo;
+extern unsigned int gPadRemapHi;
+extern int gBtPairedValid;
+extern u8 gBtPairedAddr[6];
+extern u8 gBtPairedKey[16];
 extern int gPadMacroSource;
 extern int gPadMacroSettings;
 #endif
@@ -219,6 +223,7 @@ extern char gPS5CoverDownloadUrl[768];
 void oplRefreshGameCoverStats(void);
 void oplRefreshGameCoverStatsForSupport(item_list_t *support);
 void oplRefreshGameCoverStatsIfNeeded(item_list_t *support);
+void oplEnsureUdpfsSupportRegistered(int enabled);
 void oplRefreshMergedGameList(void);
 void oplSetGameCoverActiveSupport(item_list_t *support);
 void oplMarkGameCoverStatsDirty(void);
@@ -230,7 +235,7 @@ int oplResolveGameItem(int itemId, item_list_t *fallback, item_list_t **support,
 
 // These prefixes are relative to the device's name (meaning that they do not include the device name).
 extern char gBDMPrefix[32];
-extern char gETHPrefix[32];
+extern char gUDPFSPrefix[32];
 
 extern int gRememberLastPlayed;
 

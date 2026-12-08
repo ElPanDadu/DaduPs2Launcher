@@ -91,6 +91,7 @@ typedef struct
 #define IGR_COMBO_SELECT       0xFE
 #define IGR_COMBO_START_SELECT 0xF6
 #define IGR_COMBO_R3_L3        0xF9
+#define IGR_COMBO_REBOOT       0xF0
 #define IGR_COMBO_UP           0xEF
 
 #define IGR_SELECT_HOLD_VBLANKS 250

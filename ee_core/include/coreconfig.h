@@ -64,6 +64,11 @@ struct EECoreConfig_t
     int EnablePadEmuOp;
     int PadEmuSettings;
     int PadMacroSettings;
+    u32 PadRemapLo;
+    u32 PadRemapHi;
+    u8 BtPairedValid;
+    u8 BtPairedAddr[6];
+    u8 BtPairedKey[16];
 
     int EnableGSMOp;
     struct GsmConfig_t GsmConfig;

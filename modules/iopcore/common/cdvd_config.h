@@ -16,7 +16,7 @@
 // fakemodule_flags
 #define FAKE_MODULE_FLAG_DEV9    (1 << 0) // not used, compiled in
 #define FAKE_MODULE_FLAG_USBD    (1 << 1) // Used with BDM-USB or PADEMU
-#define FAKE_MODULE_FLAG_SMAP    (1 << 2) // Used with SMB or BDM-UDPBD
+#define FAKE_MODULE_FLAG_SMAP    (1 << 2) // Used with UDPFS
 #define FAKE_MODULE_FLAG_ATAD    (1 << 3) // not used, compiled in
 #define FAKE_MODULE_FLAG_CDVDSTM (1 << 4) // not used, compiled in
 #define FAKE_MODULE_FLAG_CDVDFSV (1 << 5) // not used, compiled in
@@ -41,24 +41,10 @@ struct cdvdman_settings_hdd
     u32 lba_start;
 } __attribute__((packed));
 
-struct cdvdman_settings_smb
+struct cdvdman_settings_udpfs
 {
     struct cdvdman_settings_common common;
-    char filename[160];
-    union
-    {
-        struct
-        {
-            // Please keep the string lengths in-sync with the limits within the UI.
-            char smb_ip[16];
-            u16 smb_port;
-            char smb_share[32];
-            char smb_prefix[32];
-            char smb_user[32];
-            char smb_password[32];
-        };
-        u16 FIDs[ISO_MAX_PARTS];
-    };
+    int iso_handle;
 } __attribute__((packed));
 
 #define BDM_MAX_FILES 1  // ISO
@@ -92,13 +78,7 @@ struct cdvdman_settings_bdm
     {                                                      \
         0x68, 0x68, 0x1234, 0x39393939, "DSKID", 16, 8, 16 \
     }
-#define CDVDMAN_SETTINGS_DEFAULT_HDD 0x12345678
-#define CDVDMAN_SETTINGS_DEFAULT_SMB                          \
-    "######  FILENAME  ######",                               \
-    {                                                         \
-        {                                                     \
-            "192.168.0.10", 0x8510, "PS2SMB", "", "GUEST", "" \
-        }                                                     \
-    }
+#define CDVDMAN_SETTINGS_DEFAULT_HDD   0x12345678
+#define CDVDMAN_SETTINGS_DEFAULT_UDPFS -1
 
 #endif

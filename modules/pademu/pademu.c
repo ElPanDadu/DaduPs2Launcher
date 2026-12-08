@@ -94,6 +94,46 @@ void pademu_mtap(sio2_transfer_data_t *td);
 
 extern struct irx_export_table _exp_pademu;
 
+static int pademu_hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    return -1;
+}
+
+static int pademu_parse_hex_u32(const char *s, u32 *out)
+{
+    u32 val = 0;
+    int i;
+    for (i = 0; i < 8; i++) {
+        int n = pademu_hex_nibble(s[i]);
+        if (n < 0)
+            return 0;
+        val = (val << 4) | (u32)n;
+    }
+    *out = val;
+    return 1;
+}
+
+#ifdef BT
+static int pademu_parse_hex_bytes(const char *s, u8 *out, int count)
+{
+    int i;
+    for (i = 0; i < count; i++) {
+        int hi = pademu_hex_nibble(s[i * 2]);
+        int lo = pademu_hex_nibble(s[i * 2 + 1]);
+        if (hi < 0 || lo < 0)
+            return 0;
+        out[i] = (u8)((hi << 4) | lo);
+    }
+    return 1;
+}
+#endif
+
 int _start(int argc, char *argv[])
 {
     union
@@ -113,6 +153,7 @@ int _start(int argc, char *argv[])
     pad_enable = 0x03;
 
     if (argc > 1) {
+        int i;
         mips_memcpy(&PadEmuSettings_local.raw, argv[1], 4);
         pad_enable = PadEmuSettings_local.pad_enable;
         pad_vibration = PadEmuSettings_local.pad_vibration;
@@ -122,6 +163,28 @@ int _start(int argc, char *argv[])
         u32 macro_settings = 0xAB;
         mips_memcpy(&macro_settings, argv[1] + 4, 4);
         padMacroInit(macro_settings);
+
+        for (i = 1; i < argc; i++) {
+            const char *a = argv[i];
+            if (a != NULL && a[0] == 'R' && a[1] == '2' && a[2] == ':') {
+                u32 remap_lo = 0, remap_hi = 0;
+                if (pademu_parse_hex_u32(a + 3, &remap_lo) &&
+                    pademu_parse_hex_u32(a + 11, &remap_hi)) {
+                    padRemapInit(remap_lo, remap_hi);
+                }
+#ifdef BT
+                if (a[19] == '1') {
+                    u8 bt_addr[6];
+                    u8 bt_key[16];
+                    if (pademu_parse_hex_bytes(a + 20, bt_addr, 6) &&
+                        pademu_parse_hex_bytes(a + 32, bt_key, 16)) {
+                        ds34bt_set_paired_key(bt_addr, bt_key);
+                    }
+                }
+#endif
+                break;
+            }
+        }
     }
 
     if (RegisterLibraryEntries(&_exp_pademu) != 0) {

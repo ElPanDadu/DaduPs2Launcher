@@ -6,6 +6,8 @@
 
 #include <stdio.h>
 #include <kernel.h>
+#include <timer.h>
+#include <timer_alarm.h>
 
 #include "include/opl.h"
 #include "include/renderman.h"
@@ -20,8 +22,11 @@ s32 guiThreadID;
 int order;
 static short int vmode = -1;
 static u8 hires = 0;
-static u8 guiWakeupCount;
+static volatile u8 guiWakeupCount = 0;
 static int vsync_id = -1;
+static int guiThreadBasePriority = 31;
+static volatile u32 rmProbeVBlankCount = 0;
+static int rmModeReady = 1;
 
 #define NUM_RM_VMODES 14
 #define RM_VMODE_AUTO 0
@@ -105,11 +110,72 @@ void rmStartFrame(void)
     order = 0;
 }
 
+static u64 rmVSyncTimeoutCallback(s32 id, u64 scheduled_time, u64 actual_time, void *arg, void *pc_value)
+{
+    (void)id;
+    (void)scheduled_time;
+    (void)actual_time;
+    (void)arg;
+    (void)pc_value;
+    if (guiWakeupCount == 0) {
+        guiWakeupCount = 2;
+        iWakeupThread(guiThreadID);
+    }
+    return 0;
+}
+
+static int rmOnProbeVBlank(int cause)
+{
+    (void)cause;
+    rmProbeVBlankCount++;
+    ExitHandler();
+    return 0;
+}
+
+// Verifies that GS CRTC is actively pulsing VBlank (INTC_VBLANK_S) using the
+// GS-independent EE BUSCLK timer so an unsupported video mode never hangs.
+static int rmCheckCrtcVBlankAlive(u32 timeoutMs)
+{
+    s32 handlerId;
+    u64 startTicks;
+    u64 timeoutTicks = MSec2TimerBusClock(timeoutMs);
+
+    DIntr();
+    rmProbeVBlankCount = 0;
+    handlerId = AddIntcHandler(INTC_VBLANK_S, &rmOnProbeVBlank, 0);
+    if (handlerId >= 0)
+        EnableIntc(INTC_VBLANK_S);
+    EIntr();
+
+    if (handlerId < 0)
+        return 1;
+
+    startTicks = GetTimerSystemTime();
+    while (rmProbeVBlankCount < 2) {
+        if ((GetTimerSystemTime() - startTicks) >= timeoutTicks)
+            break;
+    }
+
+    DIntr();
+    DisableIntc(INTC_VBLANK_S);
+    RemoveIntcHandler(INTC_VBLANK_S, handlerId);
+    EIntr();
+
+    return (rmProbeVBlankCount >= 2);
+}
+
+int rmIsModeReady(void)
+{
+    return rmModeReady;
+}
+
 void rmEndFrame(void)
 {
     if (hires) {
-        gsKit_hires_sync(gsGlobal);
-        gsKit_hires_flip(gsGlobal);
+        if (rmModeReady) {
+            gsKit_hires_sync(gsGlobal);
+            gsKit_hires_flip(gsGlobal);
+        }
     } else {
         gsKit_set_finish(gsGlobal);
         gsKit_queue_exec(gsGlobal);
@@ -118,8 +184,30 @@ void rmEndFrame(void)
         gsKit_finish();
 
         if (!gsGlobal->FirstFrame) {
-            SleepThread();
-            guiWakeupCount = 0;
+            s32 alarmId = -1;
+            int needSleep = 0;
+
+            DIntr();
+            if (guiWakeupCount == 0) {
+                needSleep = 1;
+                alarmId = iSetTimerAlarm(MSec2TimerBusClock(100), &rmVSyncTimeoutCallback, NULL);
+            } else {
+                guiWakeupCount = 0;
+                if (guiThreadID > 0)
+                    iCancelWakeupThread(guiThreadID);
+            }
+            EIntr();
+
+            if (needSleep) {
+                SleepThread();
+                DIntr();
+                if (alarmId >= 0)
+                    iReleaseTimerAlarm(alarmId);
+                guiWakeupCount = 0;
+                if (guiThreadID > 0)
+                    iCancelWakeupThread(guiThreadID);
+                EIntr();
+            }
 
             if (gsGlobal->DoubleBuffering == GS_SETTING_ON) {
                 GS_SET_DISPFB2(gsGlobal->ScreenBuffer[gsGlobal->ActiveBuffer & 1] / 8192,
@@ -137,6 +225,7 @@ void rmEndFrame(void)
 
 static int rmOnVSync(int cause)
 {
+    (void)cause;
     if (guiWakeupCount == 0) {
         guiWakeupCount = 1;
         iWakeupThread(guiThreadID);
@@ -148,7 +237,15 @@ static int rmOnVSync(int cause)
 
 void rmInit()
 {
+    ee_thread_status_t status;
     short int mode = gsKit_check_rom();
+
+    guiThreadID = GetThreadId();
+    if (ReferThreadStatus(guiThreadID, &status) == 0 && status.current_priority > 0)
+        guiThreadBasePriority = status.current_priority;
+    else
+        guiThreadBasePriority = 31;
+    guiWakeupCount = 0;
 
     rm_mode_table[RM_VMODE_AUTO].mode = mode;
     rm_mode_table[RM_VMODE_AUTO].height = (mode == GS_MODE_PAL) ? 512 : 448;
@@ -163,9 +260,6 @@ void rmInit()
     rmSetMode(1);
 
     order = 0;
-
-    guiWakeupCount = 0;
-    guiThreadID = GetThreadId();
 }
 
 int rmSetMode(int force)
@@ -182,12 +276,12 @@ int rmSetMode(int force)
 
         vmode = gVMode;
         hires = (rm_mode_table[vmode].passes > 1) ? 1 : 0;
+        rmModeReady = 1;
 
         if (hires) {
             gsGlobal = gsKit_hires_init_global();
         } else {
             gsGlobal = gsKit_init_global();
-            vsync_id = gsKit_add_vsync_handler(&rmOnVSync);
         }
         gsGlobal->Mode = rm_mode_table[vmode].mode;
         gsGlobal->Width = rm_mode_table[vmode].width;
@@ -221,9 +315,19 @@ int rmSetMode(int force)
 
         if (hires) {
             gsKit_hires_init_screen(gsGlobal, rm_mode_table[vmode].passes);
+            rmModeReady = force ? 1 : rmCheckCrtcVBlankAlive(200);
         } else {
             gsKit_init_screen(gsGlobal);
             gsKit_mode_switch(gsGlobal, GS_ONESHOT);
+            rmModeReady = force ? 1 : rmCheckCrtcVBlankAlive(200);
+
+            // Install VSync handler AFTER gsKit_init_screen (which resets GS & IMR)
+            DIntr();
+            guiWakeupCount = 0;
+            if (guiThreadID > 0)
+                iCancelWakeupThread(guiThreadID);
+            EIntr();
+            vsync_id = gsKit_add_vsync_handler(&rmOnVSync);
         }
 
         gsKit_set_test(gsGlobal, GS_ZTEST_OFF);
@@ -231,14 +335,19 @@ int rmSetMode(int force)
 
         // reset the contents of the screen to avoid garbage being displayed
         if (hires) {
-            gsKit_hires_sync(gsGlobal);
-            gsKit_hires_flip(gsGlobal);
+            if (rmModeReady) {
+                gsKit_hires_sync(gsGlobal);
+                gsKit_hires_flip(gsGlobal);
+            }
         } else {
             gsKit_clear(gsGlobal, gColBlack);
-            gsKit_sync_flip(gsGlobal);
+            if (rmModeReady)
+                gsKit_sync_flip(gsGlobal);
+            else
+                gsKit_setactive(gsGlobal);
         }
 
-        LOG("RENDERMAN New vmode: %d, %d x %d\n", vmode, gsGlobal->Width, gsGlobal->Height);
+        LOG("RENDERMAN New vmode: %d, %d x %d (ready=%d)\n", vmode, gsGlobal->Width, gsGlobal->Height, rmModeReady);
     }
 
     rmSetDisplayOffset(gXOff, gYOff);
@@ -265,10 +374,21 @@ void rmEnd(void)
 {
     if (hires) {
         gsKit_hires_deinit_global(gsGlobal);
+        if (guiThreadID > 0)
+            ChangeThreadPriority(guiThreadID, guiThreadBasePriority);
     } else {
+        if (vsync_id >= 0) {
+            gsKit_remove_vsync_handler(vsync_id);
+            vsync_id = -1;
+        }
         gsKit_deinit_global(gsGlobal);
-        gsKit_remove_vsync_handler(vsync_id);
     }
+
+    DIntr();
+    guiWakeupCount = 0;
+    if (guiThreadID > 0)
+        iCancelWakeupThread(guiThreadID);
+    EIntr();
 
     vmode = -1;
 }
@@ -490,6 +610,63 @@ void rmDrawLine(int x1, int y1, int x2, int y2, u64 color)
 
     gsGlobal->PrimAlphaEnable = GS_SETTING_ON;
     gsKit_prim_line(gsGlobal, fx1, fy1, fx2, fy2, order, color);
+    order++;
+}
+
+static inline float rmScaleXf(float x)
+{
+    return (x * (float)iDisplayWidth) / 640.0f + fRenderXOff;
+}
+
+static inline float rmScaleYf(float y)
+{
+    return (y * (float)iDisplayHeight) / 480.0f + fRenderYOff;
+}
+
+void rmDrawTriangleColor(float x1, float y1, float x2, float y2, float x3, float y3, u64 color)
+{
+    gsGlobal->PrimAlphaEnable = GS_SETTING_ON;
+    gsKit_prim_triangle(gsGlobal,
+                        rmScaleXf(x1), rmScaleYf(y1),
+                        rmScaleXf(x2), rmScaleYf(y2),
+                        rmScaleXf(x3), rmScaleYf(y3),
+                        order, color);
+    order++;
+}
+
+void rmDrawQuadColor(float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4, u64 color)
+{
+    gsGlobal->PrimAlphaEnable = GS_SETTING_ON;
+    gsKit_prim_quad(gsGlobal,
+                    rmScaleXf(x1), rmScaleYf(y1),
+                    rmScaleXf(x2), rmScaleYf(y2),
+                    rmScaleXf(x3), rmScaleYf(y3),
+                    rmScaleXf(x4), rmScaleYf(y4),
+                    order, color);
+    order++;
+}
+
+void rmDrawSkewedTexture(GSTEXTURE *txt, float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4,
+                         float u0, float v0, float u1, float v1, u64 color)
+{
+    if (!txt || !txt->Mem)
+        return;
+
+    if ((txt->PSM == GS_PSM_CT32) || (txt->Clut && txt->ClutPSM == GS_PSM_CT32)) {
+        gsGlobal->PrimAlphaEnable = GS_SETTING_ON;
+        gsKit_set_test(gsGlobal, GS_ATEST_ON);
+    } else {
+        gsGlobal->PrimAlphaEnable = GS_SETTING_OFF;
+        gsKit_set_test(gsGlobal, GS_ATEST_OFF);
+    }
+
+    gsKit_TexManager_bind(gsGlobal, txt);
+    gsKit_prim_quad_texture(gsGlobal, txt,
+                            rmScaleXf(x1), rmScaleYf(y1), u0, v0,
+                            rmScaleXf(x2), rmScaleYf(y2), u1, v0,
+                            rmScaleXf(x3), rmScaleYf(y3), u0, v1,
+                            rmScaleXf(x4), rmScaleYf(y4), u1, v1,
+                            order, color);
     order++;
 }
 

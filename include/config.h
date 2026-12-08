@@ -59,6 +59,10 @@ enum CONFIG_INDEX {
 #define CONFIG_ITEM_PADEMUSOURCE     "$PADEMUSource"
 #define CONFIG_ITEM_ENABLEPADEMU     "$EnablePadEmu"
 #define CONFIG_ITEM_PADEMUSETTINGS   "$PadEmuSettings"
+#define CONFIG_ITEM_PADEMU_PORTMODE  "$PadEmuPortMode"
+#define CONFIG_ITEM_PADREMAP_PRESET  "$PadRemapPreset"
+#define CONFIG_ITEM_PADREMAP_LO      "$PadRemapLo"
+#define CONFIG_ITEM_PADREMAP_HI      "$PadRemapHi"
 #define CONFIG_ITEM_PADMACROSETTINGS "$PadMacroSettings"
 #define CONFIG_ITEM_PADMACROSOURCE   "$PadMacroSource"
 
@@ -87,16 +91,15 @@ enum CONFIG_INDEX {
 #define CONFIG_OPL_ENABLE_WRITE         "enable_delete_rename"
 #define CONFIG_OPL_HDD_SPINDOWN         "hdd_spindown"
 #define CONFIG_OPL_BDM_PREFIX           "usb_prefix" // Leave this "usb" for compatibility
-#define CONFIG_OPL_ETH_PREFIX           "eth_prefix"
+#define CONFIG_OPL_UDPFS_PREFIX         "udpfs_prefix"
 #define CONFIG_OPL_REMEMBER_LAST        "remember_last"
 #define CONFIG_OPL_AUTOSTART_LAST       "autostart_last"
 #define CONFIG_OPL_BDM_MODE             "usb_mode" // Leave this "usb" for compatibility
 #define CONFIG_OPL_HDD_MODE             "hdd_mode"
-#define CONFIG_OPL_ETH_MODE             "eth_mode"
+#define CONFIG_OPL_UDPFS_MODE           "udpfs_mode"
 #define CONFIG_OPL_APP_MODE             "app_mode"
 #define CONFIG_OPL_BDM_CACHE            "bdm_cache"
 #define CONFIG_OPL_HDD_CACHE            "hdd_cache"
-#define CONFIG_OPL_SMB_CACHE            "smb_cache"
 #define CONFIG_OPL_ENABLE_ILINK         "enable_ilink"
 #define CONFIG_OPL_ENABLE_MX4SIO        "enable_mx4sio"
 #define CONFIG_OPL_ENABLE_BDMHDD        "enable_bdm_hdd"
@@ -111,6 +114,8 @@ enum CONFIG_INDEX {
 #define CONFIG_OPL_DEFAULT_BGM_PATH     "default_bgm_path"
 #define CONFIG_OPL_XSENSITIVITY         "x_sensitivity"
 #define CONFIG_OPL_YSENSITIVITY         "y_sensitivity"
+#define CONFIG_OPL_BT_PAIRED_ADDR       "bt_paired_addr"
+#define CONFIG_OPL_BT_PAIRED_KEY        "bt_paired_key"
 
 // Network config keys
 #define CONFIG_NET_ETH_LINKM          "eth_linkmode"
@@ -119,13 +124,6 @@ enum CONFIG_INDEX {
 #define CONFIG_NET_PS2_NETM           "ps2_netmask"
 #define CONFIG_NET_PS2_GATEW          "ps2_gateway"
 #define CONFIG_NET_PS2_DNS            "ps2_dns"
-#define CONFIG_NET_SMB_NB_ADDR        "smb_share_nb_addr"
-#define CONFIG_NET_SMB_IP_ADDR        "smb_ip"
-#define CONFIG_NET_SMB_NBNS           "smb_share_use_nbns"
-#define CONFIG_NET_SMB_SHARE          "smb_share"
-#define CONFIG_NET_SMB_USER           "smb_user"
-#define CONFIG_NET_SMB_PASSW          "smb_pass"
-#define CONFIG_NET_SMB_PORT           "smb_port"
 #define CONFIG_NET_NBD_DEFAULT_EXPORT "nbd_default_export"
 
 #define CONFIG_KEY_NAME_LEN  32

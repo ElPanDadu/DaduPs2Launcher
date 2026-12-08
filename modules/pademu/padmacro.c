@@ -1,8 +1,13 @@
 #include "padmacro.h"
+#include "padremap.h"
 
+#ifndef HOST_UNIT_TEST
 #include "loadcore.h"
 #include "stdio.h"
 #include "sysclib.h"
+#else
+#include <stddef.h>
+#endif
 
 // The minimum value that makes this code work is 1, but then the turbo is too fast
 // and the game misses some button presses.
@@ -64,6 +69,69 @@ static bool gTurboButtonWaiting = false; // Waiting for user to choose which but
 static u16 gTurboButtonMask = 0;         // bit 1 for each button added to turbo
 static u8 gTurboSpeed = 0;
 static u8 gTurboButtonCounter = 0;
+static u8 gPadRemapTable[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+static u8 gPadRemapEnabled = 0;
+
+void padRemapInit(u32 remapLo, u32 remapHi)
+{
+    int i;
+    int non_identity = 0;
+
+    if ((remapLo == 0 && remapHi == 0) ||
+        (remapLo == PAD_REMAP_IDENTITY_LO && remapHi == PAD_REMAP_IDENTITY_HI)) {
+        for (i = 0; i < 16; i++)
+            gPadRemapTable[i] = (u8)i;
+        gPadRemapEnabled = 0;
+        return;
+    }
+
+    for (i = 0; i < 16; i++) {
+        u8 target = padRemapGetTarget(remapLo, remapHi, i);
+        gPadRemapTable[i] = target;
+        if (target != (u8)i)
+            non_identity = 1;
+    }
+    gPadRemapEnabled = (u8)non_identity;
+}
+
+void padRemapApply(struct ds2report *rep)
+{
+    u16 src_btns;
+    u16 dst_btns = 0;
+    u8 orig_press[12];
+    u8 new_press[12];
+    int i;
+
+    if (!gPadRemapEnabled)
+        return;
+
+    src_btns = (u16)(~rep->nButtonState);
+    for (i = 0; i < 12; i++) {
+        orig_press[i] = ((u8 *)rep)[button_to_analog_lookup[i]];
+        new_press[i] = 0;
+    }
+
+    for (i = 0; i < 16; i++) {
+        u8 dst = gPadRemapTable[i];
+        if (src_btns & (1U << i)) {
+            dst_btns |= (u16)(1U << dst);
+            if (dst >= 4) {
+                u8 p = (i >= 4) ? orig_press[i - 4] : 0xFF;
+                if (p == 0)
+                    p = 0xFF;
+                if (p > new_press[dst - 4])
+                    new_press[dst - 4] = p;
+            }
+        } else if (i >= 4 && dst >= 4 && orig_press[i - 4] > new_press[dst - 4]) {
+            new_press[dst - 4] = orig_press[i - 4];
+        }
+    }
+
+    rep->nButtonState = (u16)(~dst_btns);
+    for (i = 0; i < 12; i++) {
+        ((u8 *)rep)[button_to_analog_lookup[i]] = new_press[i];
+    }
+}
 
 void padMacroInit(u32 padMacroSettings)
 {
@@ -251,6 +319,7 @@ bool padMacroPerform(struct ds2report *rep, bool special_button)
 
     scaleAnalogSticks(rep);
     performTurbo(rep);
+    padRemapApply(rep);
 
     return action_happened;
 }

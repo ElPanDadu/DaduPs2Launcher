@@ -414,6 +414,50 @@ void guiGameShowGSConfig(void)
     diaExecuteDialog(diaGSConfig, -1, 1, &guiGameGSMUpdater);
 }
 
+void guiGameGetGSMGlobal(int *enable, int *vmode, int *fieldFix)
+{
+    int en = 0;
+    int mode = 0;
+    int ff = 0;
+    config_set_t *configGame = configGetByType(CONFIG_GAME);
+
+    if (configGame != NULL) {
+        configGetInt(configGame, CONFIG_ITEM_ENABLEGSM, &en);
+        configGetInt(configGame, CONFIG_ITEM_GSMVMODE, &mode);
+        configGetInt(configGame, CONFIG_ITEM_GSMFIELDFIX, &ff);
+    }
+
+    if (mode < 0 || mode >= 29)
+        mode = 0;
+
+    if (enable != NULL)
+        *enable = en ? 1 : 0;
+    if (vmode != NULL)
+        *vmode = mode;
+    if (fieldFix != NULL)
+        *fieldFix = ff ? 1 : 0;
+}
+
+void guiGameSetGSMGlobal(int enable, int vmode, int fieldFix)
+{
+    config_set_t *configGame = configGetByType(CONFIG_GAME);
+    if (vmode < 0 || vmode >= 29)
+        vmode = 0;
+
+    gGSMSource = SETTINGS_GLOBAL;
+    EnableGSM = enable ? 1 : 0;
+    GSMVMode = EnableGSM ? vmode : 0;
+    if (fieldFix >= 0)
+        GSMFIELDFix = fieldFix ? 1 : 0;
+
+    if (configGame != NULL) {
+        configSetInt(configGame, CONFIG_ITEM_ENABLEGSM, EnableGSM);
+        configSetInt(configGame, CONFIG_ITEM_GSMVMODE, GSMVMode);
+        if (fieldFix >= 0)
+            configSetInt(configGame, CONFIG_ITEM_GSMFIELDFIX, GSMFIELDFix);
+    }
+}
+
 // CHEATS
 static void guiGameSetCheatSettingsState(void)
 {
@@ -943,39 +987,41 @@ int guiGameGetPadEmuGlobalController(void)
     config_set_t *configGame = configGetByType(CONFIG_GAME);
 
     configGetInt(configOPL, PS5_CONTROLLER_TYPE_KEY, &controllerType);
-    if (controllerType >= 0 && controllerType <= 3)
+    if (controllerType == 3)
+        return 1; // Migrate legacy "Xbox USB" to unified "USB Universal"
+    if (controllerType >= 0 && controllerType <= 2)
         return controllerType;
 
     configGetInt(configGame, CONFIG_ITEM_ENABLEPADEMU, &enablePadEmu);
     configGetInt(configGame, CONFIG_ITEM_PADEMUSETTINGS, &padEmuSettings);
 
     if (!enablePadEmu)
-        return ((padEmuSettings >> 24) == 3) ? 3 : 0;
-
-    if ((padEmuSettings >> 24) == 3)
-        return 0;
+        return ((padEmuSettings >> 24) == 3) ? 1 : 0;
 
     return (padEmuSettings & 0xFF) ? 2 : 1;
 }
 
 void guiGameSetPadEmuGlobalController(int controllerType)
 {
+    int portMode = guiGameGetPadEmuGlobalPortMode();
+    int portBits = (portMode == 2) ? 0x02 : (portMode == 3 ? 0x03 : 0x01);
+
+    if (controllerType == 3)
+        controllerType = 1;
+
     gPadEmuSource = SETTINGS_GLOBAL;
 
     switch (controllerType) {
-        case 1: // PS3/PS4 USB.
+        case 1: // USB Universal (Xbox GIP / XInput / DualSense / DS3 / DS4 / HID Generic)
             EnablePadEmu = 1;
-            PadEmuSettings = (1 << 8) | (1 << 16);
+            PadEmuSettings = (portBits << 8) | (portBits << 16);
             break;
-        case 2: // PS3/PS4 Bluetooth.
+        case 2: // Bluetooth Dongle (DS3 / DS4 / DualSense / Xbox BT / HID BT)
             EnablePadEmu = 1;
-            PadEmuSettings = 1 | (1 << 8) | (1 << 16);
+            PadEmuSettings = 1 | (portBits << 8) | (portBits << 16);
             break;
-        case 3: // Xbox USB.
-            EnablePadEmu = 1;
-            PadEmuSettings = (1 << 8) | (1 << 16);
-            break;
-        default:
+        default: // PS2 DualShock 2
+            controllerType = 0;
             EnablePadEmu = 0;
             PadEmuSettings = 0;
             break;
@@ -989,6 +1035,59 @@ void guiGameSetPadEmuGlobalController(int controllerType)
     configSetInt(configOPL, PS5_CONTROLLER_TYPE_KEY, controllerType);
     configSetInt(configGame, CONFIG_ITEM_ENABLEPADEMU, EnablePadEmu);
     configSetInt(configGame, CONFIG_ITEM_PADEMUSETTINGS, PadEmuSettings);
+}
+
+int guiGameGetPadEmuGlobalPortMode(void)
+{
+    int portMode = 0;
+    config_set_t *configGame = configGetByType(CONFIG_GAME);
+    if (configGetInt(configGame, CONFIG_ITEM_PADEMU_PORTMODE, &portMode) && portMode >= 0 && portMode <= 3)
+        return portMode;
+    return 0;
+}
+
+void guiGameSetPadEmuGlobalPortMode(int portMode)
+{
+    config_set_t *configGame = configGetByType(CONFIG_GAME);
+    if (portMode < 0 || portMode > 3)
+        portMode = 0;
+    gPadEmuPortMode = portMode;
+    configSetInt(configGame, CONFIG_ITEM_PADEMU_PORTMODE, portMode);
+}
+
+int guiGameGetPadRemapGlobal(unsigned int *lo, unsigned int *hi)
+{
+    int preset = 0;
+    int rlo = 0x76543210;
+    int rhi = (int)0xFEDCBA98U;
+    config_set_t *configGame = configGetByType(CONFIG_GAME);
+
+    configGetInt(configGame, CONFIG_ITEM_PADREMAP_PRESET, &preset);
+    if (preset < 0 || preset > 4)
+        preset = 0;
+    if (configGetInt(configGame, CONFIG_ITEM_PADREMAP_LO, &rlo) && lo != NULL)
+        *lo = (unsigned int)rlo;
+    else if (lo != NULL)
+        *lo = 0x76543210U;
+    if (configGetInt(configGame, CONFIG_ITEM_PADREMAP_HI, &rhi) && hi != NULL)
+        *hi = (unsigned int)rhi;
+    else if (hi != NULL)
+        *hi = 0xFEDCBA98U;
+
+    return preset;
+}
+
+void guiGameSetPadRemapGlobal(int preset, unsigned int lo, unsigned int hi)
+{
+    config_set_t *configGame = configGetByType(CONFIG_GAME);
+    if (preset < 0 || preset > 4)
+        preset = 0;
+    gPadRemapPreset = preset;
+    gPadRemapLo = lo;
+    gPadRemapHi = hi;
+    configSetInt(configGame, CONFIG_ITEM_PADREMAP_PRESET, preset);
+    configSetInt(configGame, CONFIG_ITEM_PADREMAP_LO, (int)lo);
+    configSetInt(configGame, CONFIG_ITEM_PADREMAP_HI, (int)hi);
 }
 
 void guiGameSavePadMacroGlobalConfig(config_set_t *configGame)
@@ -1176,6 +1275,10 @@ void guiGameRemoveGlobalSettings(config_set_t *configGame)
         // PADEMU
         configRemoveKey(configGame, CONFIG_ITEM_ENABLEPADEMU);
         configRemoveKey(configGame, CONFIG_ITEM_PADEMUSETTINGS);
+        configRemoveKey(configGame, CONFIG_ITEM_PADEMU_PORTMODE);
+        configRemoveKey(configGame, CONFIG_ITEM_PADREMAP_PRESET);
+        configRemoveKey(configGame, CONFIG_ITEM_PADREMAP_LO);
+        configRemoveKey(configGame, CONFIG_ITEM_PADREMAP_HI);
         configRemoveKey(configGame, CONFIG_ITEM_PADMACROSETTINGS);
 #endif
         saveConfig(CONFIG_GAME, 0);
@@ -1216,6 +1319,10 @@ void guiGameRemoveSettings(config_set_t *configSet)
         configRemoveKey(configSet, CONFIG_ITEM_PADEMUSOURCE);
         configRemoveKey(configSet, CONFIG_ITEM_ENABLEPADEMU);
         configRemoveKey(configSet, CONFIG_ITEM_PADEMUSETTINGS);
+        configRemoveKey(configSet, CONFIG_ITEM_PADEMU_PORTMODE);
+        configRemoveKey(configSet, CONFIG_ITEM_PADREMAP_PRESET);
+        configRemoveKey(configSet, CONFIG_ITEM_PADREMAP_LO);
+        configRemoveKey(configSet, CONFIG_ITEM_PADREMAP_HI);
         configRemoveKey(configSet, CONFIG_ITEM_PADMACROSETTINGS);
         configRemoveKey(configSet, CONFIG_ITEM_PADMACROSOURCE);
 #endif

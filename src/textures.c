@@ -3,6 +3,8 @@
 #include "include/util.h"
 #include "include/ioman.h"
 #include <png.h>
+#include <setjmp.h>
+#include <jpeglib.h>
 
 extern int debugOpenProbe(const char *path);
 
@@ -390,6 +392,77 @@ static void texReadData(GSTEXTURE *texture, png_structp pngPtr, png_infop infoPt
     png_read_end(pngPtr, NULL);
 }
 
+typedef struct
+{
+    struct jpeg_error_mgr pub;
+    jmp_buf setjmp_buffer;
+} tex_jpeg_error_mgr_t;
+
+static void texJpegErrorExit(j_common_ptr cinfo)
+{
+    tex_jpeg_error_mgr_t *errMgr = (tex_jpeg_error_mgr_t *)cinfo->err;
+    longjmp(errMgr->setjmp_buffer, 1);
+}
+
+static void texJpegOutputMessage(j_common_ptr cinfo)
+{
+    (void)cinfo;
+}
+
+static int texLoadJpegBuffer(GSTEXTURE *texture, const u8 *buffer, size_t size)
+{
+    struct jpeg_decompress_struct cinfo;
+    tex_jpeg_error_mgr_t jerr;
+
+    if (buffer == NULL || size < 2)
+        return ERR_BAD_FILE;
+
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = texJpegErrorExit;
+    jerr.pub.output_message = texJpegOutputMessage;
+
+    if (setjmp(jerr.setjmp_buffer)) {
+        jpeg_destroy_decompress(&cinfo);
+        texFree(texture);
+        return ERR_BAD_FILE;
+    }
+
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, (const unsigned char *)buffer, (unsigned long)size);
+    jpeg_read_header(&cinfo, TRUE);
+    cinfo.out_color_space = JCS_RGB;
+    jpeg_start_decompress(&cinfo);
+
+    texture->Width = cinfo.output_width;
+    texture->Height = cinfo.output_height;
+    texture->PSM = GS_PSM_CT24;
+
+    if (cinfo.output_components != 3 || texSizeValidate(texture->Width, texture->Height, texture->PSM) < 0) {
+        jpeg_destroy_decompress(&cinfo);
+        texFree(texture);
+        return ERR_BAD_DIMENSION;
+    }
+
+    size_t texSize = gsKit_texture_size_ee(texture->Width, texture->Height, texture->PSM);
+    texture->Mem = memalign(128, texSize);
+    if (!texture->Mem) {
+        jpeg_destroy_decompress(&cinfo);
+        texFree(texture);
+        return ERR_BAD_FILE;
+    }
+
+    size_t rowStride = (size_t)texture->Width * 3;
+    u8 *dst = (u8 *)texture->Mem;
+    while (cinfo.output_scanline < cinfo.output_height) {
+        JSAMPROW rowPtr = (JSAMPROW)(dst + (size_t)cinfo.output_scanline * rowStride);
+        jpeg_read_scanlines(&cinfo, &rowPtr, 1);
+    }
+
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+    return 0;
+}
+
 static int texLoadAll(GSTEXTURE *texture, const char *filePath, int texId, void **textureData)
 {
     texPrepare(texture);
@@ -407,6 +480,10 @@ static int texLoadAll(GSTEXTURE *texture, const char *filePath, int texId, void 
 
         int fileSize = lseek(fd, 0, SEEK_END);
         lseek(fd, 0, SEEK_SET);
+        if (fileSize <= 0) {
+            close(fd);
+            return ERR_BAD_FILE;
+        }
 
         pFileBuffer = malloc(fileSize);
         if (pFileBuffer == NULL) {
@@ -422,6 +499,12 @@ static int texLoadAll(GSTEXTURE *texture, const char *filePath, int texId, void 
         }
 
         close(fd);
+
+        if (fileSize >= 2 && ((const u8 *)pFileBuffer)[0] == 0xFF && ((const u8 *)pFileBuffer)[1] == 0xD8) {
+            int jpegRes = texLoadJpegBuffer(texture, (const u8 *)pFileBuffer, (size_t)fileSize);
+            free(pFileBuffer);
+            return jpegRes;
+        }
 
         PngFileBufferPtr = pFileBuffer;
         readData = &PngFileBufferPtr;
@@ -543,29 +626,33 @@ int texLoadMem(GSTEXTURE *texture, void **textureData)
 
 int texDiscoverLoad(GSTEXTURE *texture, const char *path, int texId)
 {
+    static const char *const exts[] = {"png", "jpg"};
     char filePath[256];
+    int i;
 
     LOG("texDiscoverLoad(%s)\n", path);
 
-    if (texId != -1)
-        snprintf(filePath, sizeof(filePath), "%s%s.%s", path, internalDefault[texId].name, "png");
-    else
-        snprintf(filePath, sizeof(filePath), "%s.%s", path, "png");
+    for (i = 0; i < (int)(sizeof(exts) / sizeof(exts[0])); i++) {
+        if (texId != -1)
+            snprintf(filePath, sizeof(filePath), "%s%s.%s", path, internalDefault[texId].name, exts[i]);
+        else
+            snprintf(filePath, sizeof(filePath), "%s.%s", path, exts[i]);
 
-    if (strncasecmp(filePath, "host", 4) == 0) {
-        int slashIdx;
-        for (slashIdx = 0; filePath[slashIdx]; slashIdx++) {
-            if (filePath[slashIdx] == '/') {
-                filePath[slashIdx] = '\\';
+        if (strncasecmp(filePath, "host", 4) == 0) {
+            int slashIdx;
+            for (slashIdx = 0; filePath[slashIdx]; slashIdx++) {
+                if (filePath[slashIdx] == '/') {
+                    filePath[slashIdx] = '\\';
+                }
             }
         }
-    }
 
-    int fd = debugOpenProbe(filePath);
-    if (fd >= 0) {
-        // File found, load it
-        close(fd);
-        return (texLoad(texture, filePath) >= 0) ? 0 : ERR_BAD_FILE;
+        int fd = debugOpenProbe(filePath);
+        if (fd >= 0) {
+            // File found, load it
+            close(fd);
+            return (texLoad(texture, filePath) >= 0) ? 0 : ERR_BAD_FILE;
+        }
     }
 
     return ERR_BAD_FILE;

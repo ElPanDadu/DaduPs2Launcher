@@ -12,6 +12,7 @@
 #include "include/ps2cnf.h"
 #include "include/gui.h"
 #include "include/pad.h"
+#include "include/padremap.h"
 
 #define NEWLIB_PORT_AWARE
 #include <fileXio_rpc.h> // fileXioMount("iso:", ***), fileXioUmount("iso:")
@@ -291,7 +292,6 @@ static int scanForISO(char *path, char type, struct game_list_t **glist)
     char fullpath[256];
     struct dirent *dirent;
     DIR *dir;
-    int isSMBPath = !strncasecmp(path, "smb", 3);
 
     int cacheLoaded = loadISOGameListCache(path, &cache) == 0;
 
@@ -329,13 +329,6 @@ static int scanForISO(char *path, char type, struct game_list_t **glist)
             } else if (cacheLoaded && queryISOGameListCache(&cache, &cachedGInfo, dirent->d_name) == 0) {
                 // use cached entry
                 memcpy(game, &cachedGInfo, sizeof(base_game_info_t));
-            } else if (isSMBPath) {
-                strncpy(game->startup, dirent->d_name, GAME_STARTUP_MAX - 1);
-                game->startup[GAME_STARTUP_MAX - 1] = '\0';
-                strncpy(game->name, dirent->d_name, NameLen);
-                game->name[NameLen] = '\0';
-                strncpy(game->extension, &dirent->d_name[NameLen], sizeof(game->extension) - 1);
-                game->extension[sizeof(game->extension) - 1] = '\0';
             } else {
                 // need to mount and read SYSTEM.CNF
                 char startup[GAME_STARTUP_MAX];
@@ -434,8 +427,10 @@ int sbReadList(base_game_info_t **list, const char *prefix, int *fsize, int *gam
             }
         }
         close(fd);
-    } else if (count > 0) {
-        newList = (base_game_info_t *)malloc(sizeof(base_game_info_t) * count);
+    } else {
+        *fsize = -1;
+        if (count > 0)
+            newList = (base_game_info_t *)malloc(sizeof(base_game_info_t) * count);
     }
 
     if (newList != NULL) {
@@ -590,25 +585,42 @@ static void sbApplyPadEmuPhysicalPriority(void)
     if (!gEnablePadEmu)
         return;
 
-    if (gPadEmuSettings & 0xFF)
-        return;
-
     enabledPorts = (gPadEmuSettings >> 8) & 0x0F;
     vibrationPorts = (gPadEmuSettings >> 16) & 0x0F;
 
-    if (padIsPhysicalDualShockConnected(0)) {
-        if ((enabledPorts & 0x01) && !padIsPhysicalDualShockConnected(1)) {
-            enabledPorts = (enabledPorts & ~0x01) | 0x02;
-            vibrationPorts = (vibrationPorts & ~0x01) | 0x02;
-        } else {
-            enabledPorts &= ~0x01;
-            vibrationPorts &= ~0x01;
-        }
-    }
-
-    if (padIsPhysicalDualShockConnected(1)) {
-        enabledPorts &= ~0x02;
-        vibrationPorts &= ~0x02;
+    switch (gPadEmuPortMode) {
+        case PADEMU_PORTMODE_FORCE_P1:
+            enabledPorts = 0x01;
+            vibrationPorts = 0x01;
+            break;
+        case PADEMU_PORTMODE_P2:
+            enabledPorts = 0x02;
+            vibrationPorts = 0x02;
+            break;
+        case PADEMU_PORTMODE_P1_P2:
+            enabledPorts = 0x03;
+            vibrationPorts = 0x03;
+            break;
+        case PADEMU_PORTMODE_AUTO:
+        default:
+            if (enabledPorts == 0) {
+                enabledPorts = 0x01;
+                vibrationPorts = 0x01;
+            }
+            if (padIsPhysicalDualShockConnected(0)) {
+                if ((enabledPorts & 0x01) && !padIsPhysicalDualShockConnected(1)) {
+                    enabledPorts = (enabledPorts & ~0x01) | 0x02;
+                    vibrationPorts = (vibrationPorts & ~0x01) | 0x02;
+                } else {
+                    enabledPorts &= ~0x01;
+                    vibrationPorts &= ~0x01;
+                }
+            }
+            if (padIsPhysicalDualShockConnected(1)) {
+                enabledPorts &= ~0x02;
+                vibrationPorts &= ~0x02;
+            }
+            break;
     }
 
     gPadEmuSettings &= ~((0x0F << 8) | (0x0F << 16));
@@ -681,15 +693,67 @@ int sbPrepare(base_game_info_t *game, config_set_t *configSet, int size_cdvdman,
     gPadEmuSource = 0;
     gEnablePadEmu = 0;
     gPadEmuSettings = 0;
+    gPadEmuPortMode = PADEMU_PORTMODE_AUTO;
+    gPadRemapPreset = PAD_REMAP_PRESET_DEFAULT;
+    gPadRemapLo = PAD_REMAP_IDENTITY_LO;
+    gPadRemapHi = PAD_REMAP_IDENTITY_HI;
     gPadMacroSource = 0;
     gPadMacroSettings = 0;
 
-    if (configGetInt(configSet, CONFIG_ITEM_PADEMUSOURCE, &gPadEmuSource)) {
-        configGetInt(configSet, CONFIG_ITEM_ENABLEPADEMU, &gEnablePadEmu);
-        configGetInt(configSet, CONFIG_ITEM_PADEMUSETTINGS, &gPadEmuSettings);
-    } else {
-        configGetInt(configGame, CONFIG_ITEM_ENABLEPADEMU, &gEnablePadEmu);
-        configGetInt(configGame, CONFIG_ITEM_PADEMUSETTINGS, &gPadEmuSettings);
+    {
+        int globalPadEmuSettings = 0;
+        int tmp = 0;
+
+        configGetInt(configGame, CONFIG_ITEM_PADEMUSETTINGS, &globalPadEmuSettings);
+
+        if (configGetInt(configSet, CONFIG_ITEM_PADEMUSOURCE, &gPadEmuSource) && gPadEmuSource == 1) {
+            configGetInt(configSet, CONFIG_ITEM_ENABLEPADEMU, &gEnablePadEmu);
+            if (!configGetInt(configSet, CONFIG_ITEM_PADEMUSETTINGS, &gPadEmuSettings))
+                gPadEmuSettings = globalPadEmuSettings;
+            if (gEnablePadEmu && ((gPadEmuSettings >> 8) & 0x0F) == 0)
+                gPadEmuSettings |= (1 << 8) | (1 << 16);
+        } else {
+            configGetInt(configGame, CONFIG_ITEM_ENABLEPADEMU, &gEnablePadEmu);
+            gPadEmuSettings = globalPadEmuSettings;
+        }
+
+        if (configGetInt(configSet, CONFIG_ITEM_PADEMU_PORTMODE, &tmp) && tmp >= 0 && tmp < PADEMU_PORTMODE_COUNT) {
+            gPadEmuPortMode = tmp;
+        } else if (configGetInt(configGame, CONFIG_ITEM_PADEMU_PORTMODE, &tmp) && tmp >= 0 && tmp < PADEMU_PORTMODE_COUNT) {
+            gPadEmuPortMode = tmp;
+        }
+
+        if (configGetInt(configSet, CONFIG_ITEM_PADREMAP_PRESET, &tmp) && tmp >= 0 && tmp < PAD_REMAP_PRESET_COUNT) {
+            gPadRemapPreset = tmp;
+            if (gPadRemapPreset == PAD_REMAP_PRESET_CUSTOM) {
+                int lo = (int)PAD_REMAP_IDENTITY_LO;
+                int hi = (int)PAD_REMAP_IDENTITY_HI;
+                configGetInt(configSet, CONFIG_ITEM_PADREMAP_LO, &lo);
+                configGetInt(configSet, CONFIG_ITEM_PADREMAP_HI, &hi);
+                gPadRemapLo = (unsigned int)lo;
+                gPadRemapHi = (unsigned int)hi;
+            } else {
+                uint32_t lo, hi;
+                padRemapGetPresetMasks(gPadRemapPreset, &lo, &hi);
+                gPadRemapLo = lo;
+                gPadRemapHi = hi;
+            }
+        } else if (configGetInt(configGame, CONFIG_ITEM_PADREMAP_PRESET, &tmp) && tmp >= 0 && tmp < PAD_REMAP_PRESET_COUNT) {
+            gPadRemapPreset = tmp;
+            if (gPadRemapPreset == PAD_REMAP_PRESET_CUSTOM) {
+                int lo = (int)PAD_REMAP_IDENTITY_LO;
+                int hi = (int)PAD_REMAP_IDENTITY_HI;
+                configGetInt(configGame, CONFIG_ITEM_PADREMAP_LO, &lo);
+                configGetInt(configGame, CONFIG_ITEM_PADREMAP_HI, &hi);
+                gPadRemapLo = (unsigned int)lo;
+                gPadRemapHi = (unsigned int)hi;
+            } else {
+                uint32_t lo, hi;
+                padRemapGetPresetMasks(gPadRemapPreset, &lo, &hi);
+                gPadRemapLo = lo;
+                gPadRemapHi = hi;
+            }
+        }
     }
 
     if (configGetInt(configSet, CONFIG_ITEM_PADMACROSOURCE, &gPadMacroSource)) {
@@ -876,7 +940,7 @@ static void sbCreateFoldersFromList(const char *path, const char **folders)
 
 void sbCreateFolders(const char *path, int createDiscImgFolders)
 {
-    const char *basicFolders[] = {"CFG", "THM", "LNG", "ART", "LOGO", "VMC", "CHT", "APPS", NULL};
+    const char *basicFolders[] = {"CFG", "THM", "LNG", "ART", "ARTL", "LOGO", "VMC", "CHT", "APPS", NULL};
     const char *discImgFolders[] = {"CD", "DVD", NULL};
 
     sbCreateFoldersFromList(path, basicFolders);

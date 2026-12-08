@@ -215,23 +215,11 @@ DECLARE_EXPORT_TABLE(oplutils, 1, 2)
 #ifdef HDD_DRIVER
 	DECLARE_EXPORT(sceAtaDmaTransfer)
 #endif
-#ifdef SMB_DRIVER
-	DECLARE_EXPORT(smb_OpenAndX)
-	DECLARE_EXPORT(smb_ReadFile)
-	DECLARE_EXPORT(smb_WriteFile)
-	DECLARE_EXPORT(smb_Close)
+#ifdef UDPFS_DRIVER
+	DECLARE_EXPORT(udpfs_vmc_read)
+	DECLARE_EXPORT(udpfs_vmc_write)
 #endif
 END_EXPORT_TABLE
-
-#ifdef SMB_DRIVER
-DECLARE_EXPORT_TABLE(oplsmb, 1, 1)
-	DECLARE_EXPORT(_retonly)
-	DECLARE_EXPORT(_retonly)
-	DECLARE_EXPORT(_retonly)
-	DECLARE_EXPORT(_retonly)
-	DECLARE_EXPORT(smb_NegotiateProt)
-END_EXPORT_TABLE
-#endif
 
 void _retonly(void) {}
 

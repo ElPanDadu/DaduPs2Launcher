@@ -9,6 +9,27 @@
 #define PS5_APPS_NAME_MAX   64
 #define PS5_APPS_PATH_MAX   256
 
+#define PS5_GSM_SEL_GLOBAL (-2)
+#define PS5_GSM_SEL_OFF    (-1)
+
+enum {
+    PS5_SET_UI_SKIN = 0,
+    PS5_SET_MENU_RES,
+    PS5_SET_GAME_RES,
+    PS5_SET_SELECT_BTN,
+    PS5_SET_UI_SOUND,
+    PS5_SET_SHOW_COVERS,
+    PS5_SET_SHOW_LOGO,
+    PS5_SET_SORT_GAMES,
+    PS5_SET_CONTROLLER,
+    PS5_SET_PLAYER_SLOT,
+    PS5_SET_BUTTON_REMAP,
+    PS5_SET_FMCB_AUTOBOOT,
+    PS5_SET_CARD_COVERS,
+    PS5_SET_CARD_UDPFS,
+    PS5_SET_COUNT
+};
+
 typedef struct ps5_app_item
 {
     char name[PS5_APPS_NAME_MAX];
@@ -141,6 +162,11 @@ extern ps5_app_item_t gPS5Apps[PS5_APPS_MAX_ITEMS];
 extern ps5_app_group_t gPS5AppGroups[PS5_APPS_MAX_GROUPS];
 void ps5QueueAppsScan(int force);
 void ps5LaunchSelectedApp(void);
+void ps5PollXboxNavigation(void);
+const char *ps5MenuVModeLabel(int vmode);
+int ps5MenuVModeStep(int vmode, int direction);
+const char *ps5GameGSMLabel(int selection, char *buf, int bufSize);
+int ps5GameGSMStep(int selection, int direction, int allowGlobal);
 
 // Sets the selected item if it is found in the menu list
 void menuSetSelectedItem(menu_item_t *item);

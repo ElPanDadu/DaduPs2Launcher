@@ -16,10 +16,14 @@ enum OPL_MODULE_ID {
     // mx4sio mode modules
     OPL_MODULE_ID_MX4SIOBD,
 
-    // SMB mode modules
+    // Debug network modules
     OPL_MODULE_ID_SMSTCPIP,
     OPL_MODULE_ID_SMAP,
-    OPL_MODULE_ID_SMBINIT,
+
+    // UDPFS mode modules
+    OPL_MODULE_ID_UDPFS_SMAP,
+    OPL_MODULE_ID_UDPFS_MINISTACK,
+    OPL_MODULE_ID_UDPFS_FHI,
 
     // VMC module
     OPL_MODULE_ID_MCEMU,

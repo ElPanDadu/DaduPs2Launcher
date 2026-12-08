@@ -12,6 +12,8 @@ int guiGameVmcNameHandler(char *text, int maxLen);
 void guiGameShowVMCMenu(int id, item_list_t *support);
 void guiGameShowCompatConfig(int id, item_list_t *support, config_set_t *configSet);
 void guiGameShowGSConfig(void);
+void guiGameGetGSMGlobal(int *enable, int *vmode, int *fieldFix);
+void guiGameSetGSMGlobal(int enable, int vmode, int fieldFix);
 void guiGameShowCheatConfig(void);
 
 #ifdef PADEMU
@@ -20,6 +22,10 @@ void guiGameShowPadMacroConfig(int forceGlobal);
 void guiGameSavePadEmuGlobalConfig(config_set_t *configGame);
 int guiGameGetPadEmuGlobalController(void);
 void guiGameSetPadEmuGlobalController(int controllerType);
+int guiGameGetPadEmuGlobalPortMode(void);
+void guiGameSetPadEmuGlobalPortMode(int portMode);
+int guiGameGetPadRemapGlobal(unsigned int *lo, unsigned int *hi);
+void guiGameSetPadRemapGlobal(int preset, unsigned int lo, unsigned int hi);
 void guiGameSavePadMacroGlobalConfig(config_set_t *configGame);
 #endif
 

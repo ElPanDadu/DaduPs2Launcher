@@ -25,6 +25,8 @@
 #include "../ee_core/include/coreconfig.h"
 #include <osd_config.h>
 #include <loadfile.h>
+#include <elf-loader.h>
+#include <sys/stat.h>
 #include "include/pggsm.h"
 #include "include/cheatman.h"
 #include "include/xparam.h"
@@ -388,10 +390,37 @@ void sysExecExit(void)
     exit(0);
 }
 
+void sysRebootConsole(void)
+{
+    deinit(NO_EXCEPTION, IO_MODE_SELECTED_NONE);
+
+    fileXioExit();
+    SifExitIopHeap();
+    SifLoadFileExit();
+    SifExitRpc();
+
+    SifInitRpc(0);
+#ifdef _DTL_T10000
+    while (!SifIopReset("rom0:UDNL", 0))
+        ;
+#else
+    while (!SifIopReset("", 0))
+        ;
+#endif
+    while (!SifIopSync())
+        ;
+
+    SifExitRpc();
+    FlushCache(0);
+    FlushCache(2);
+
+    Exit(0);
+}
+
 // Module bits
 #define CORE_IRX_USB    0x01
 #define CORE_IRX_ETH    0x02
-#define CORE_IRX_SMB    0x04
+#define CORE_IRX_UDPFS  0x04
 #define CORE_IRX_HDD    0x08
 #define CORE_IRX_VMC    0x10
 #define CORE_IRX_DEBUG  0x20
@@ -481,8 +510,8 @@ static unsigned int sendIrxKernelRAM(const char *startup, const char *mode_str, 
         modules |= CORE_IRX_MX4SIO;
     else if (!strcmp(mode_str, "BDM_ATA_MODE"))
         modules |= CORE_IRX_HDD;
-    else if (!strcmp(mode_str, "ETH_MODE"))
-        modules |= CORE_IRX_ETH | CORE_IRX_SMB;
+    else if (!strcmp(mode_str, "UDPFS_MODE"))
+        modules |= CORE_IRX_UDPFS;
     else
         modules |= CORE_IRX_HDD;
 
@@ -528,15 +557,13 @@ static unsigned int sendIrxKernelRAM(const char *startup, const char *mode_str, 
         irxptr_tab[modcount].info = size_mx4sio_bd_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_MX4SIOBD);
         irxptr_tab[modcount++].ptr = (void *)&mx4sio_bd_irx;
     }
-    if (modules & CORE_IRX_ETH) {
-        irxptr_tab[modcount].info = size_smap_ingame_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_SMAP);
-        irxptr_tab[modcount++].ptr = (void *)&smap_ingame_irx;
-        irxptr_tab[modcount].info = size_ingame_smstcpip_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_SMSTCPIP);
-        irxptr_tab[modcount++].ptr = (void *)&ingame_smstcpip_irx;
-    }
-    if (modules & CORE_IRX_SMB) {
-        irxptr_tab[modcount].info = size_smbinit_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_SMBINIT);
-        irxptr_tab[modcount++].ptr = (void *)&smbinit_irx;
+    if (modules & CORE_IRX_UDPFS) {
+        irxptr_tab[modcount].info = size_udpfs_smap_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_UDPFS_SMAP);
+        irxptr_tab[modcount++].ptr = (void *)&udpfs_smap_irx;
+        irxptr_tab[modcount].info = size_udpfs_ministack_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_UDPFS_MINISTACK);
+        irxptr_tab[modcount++].ptr = (void *)&udpfs_ministack_irx;
+        irxptr_tab[modcount].info = size_udpfs_fhi_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_UDPFS_FHI);
+        irxptr_tab[modcount++].ptr = (void *)&udpfs_fhi_irx;
     }
 
     if (modules & CORE_IRX_VMC) {
@@ -945,6 +972,11 @@ void sysLaunchLoaderElf(const char *filename, const char *mode_str, int size_cdv
     config->EnablePadEmuOp = gEnablePadEmu;
     config->PadEmuSettings = (unsigned int)(gPadEmuSettings >> 8);
     config->PadMacroSettings = (unsigned int)(gPadMacroSettings);
+    config->PadRemapLo = (u32)gPadRemapLo;
+    config->PadRemapHi = (u32)gPadRemapHi;
+    config->BtPairedValid = gBtPairedValid ? 1 : 0;
+    memcpy(config->BtPairedAddr, gBtPairedAddr, sizeof(config->BtPairedAddr));
+    memcpy(config->BtPairedKey, gBtPairedKey, sizeof(config->BtPairedKey));
 #endif
 
     config->CustomOSDConfigParam.spdifMode = PARAM.spdifMode;
@@ -1031,9 +1063,8 @@ void sysLaunchLoaderElf(const char *filename, const char *mode_str, int size_cdv
 
 int sysExecElf(const char *path)
 {
-    char *argv[1];
     char execPath[256];
-    t_ExecData elf;
+    struct stat st;
     int i;
 
     if (path == NULL || path[0] == '\0')
@@ -1043,23 +1074,13 @@ int sysExecElf(const char *path)
         execPath[i] = path[i];
     execPath[i] = '\0';
 
-    argv[0] = execPath;
-
-    if (SifLoadElf(execPath, &elf) != 0)
+    if (stat(execPath, &st) != 0)
         return -1;
 
-    deinit(NO_EXCEPTION, IO_MODE_SELECTED_NONE);
-    sysReset(0);
+    deinit(NO_EXCEPTION, IO_MODE_SELECTED_ALL);
 
-    FlushCache(0);
-    FlushCache(2);
-
-    SifLoadFileExit();
-    SifExitIopHeap();
-    SifExitRpc();
-
-    ExecPS2((void *)elf.epc, (void *)elf.gp, 1, argv);
-    return 0;
+    LoadELFFromFile(execPath, 0, NULL);
+    return -1;
 }
 
 int sysCheckMC(void)

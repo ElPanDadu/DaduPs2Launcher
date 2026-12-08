@@ -19,13 +19,12 @@ USE_DEV9 = 1
 endif
 endif
 
-ifeq ($(USE_SMB),1)
-IOP_BIN  = smb_cdvdman.irx
-IOP_OBJS_DIR = obj.smb/
-IOP_OBJS += device-smb.o smb.o
-IOP_CFLAGS += -DSMB_DRIVER
+ifeq ($(USE_UDPFS),1)
+IOP_BIN  = udpfs_cdvdman.irx
+IOP_OBJS_DIR = obj.udpfs/
+IOP_OBJS += device-udpfs.o
+IOP_CFLAGS += -DUDPFS_DRIVER
 USE_DEV9 = 1
-IOP_INCS += -I../../network/common
 endif
 
 ifeq ($(USE_BDM),1)

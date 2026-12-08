@@ -1,9 +1,22 @@
 # Credits
 
-PS2 Launcher is built on top of the work of many developers, artists, testers, and members of the PlayStation 2 homebrew community.
+**DaduPS2Launcher (DPL)** is built on top of the work of many developers, artists, testers, and members of the PlayStation 2 homebrew community.
 
 
-## PS2 Launcher
+## DaduPS2Launcher (DPL)
+
+**Fork maintenance, Persona 5 & Classic PS5 UI skins, UDPFS Ethernet integration & FMV streaming optimizations, universal USB/Bluetooth DirectInput + Xbox controller engine, FMCB Auto-Boot, and companion DaduPS2IsoManager integration**
+
+ElPanDadu / `@ElPanDadu`
+
+
+## UDPFS / UDPRDMA Network Stack
+
+* Rick Gaiser / `@rickgaiser` — [Neutrino](https://github.com/rickgaiser/neutrino) (`udpfs`, `udprdma`, `ministack`)
+* NathanNeurotic / `@NathanNeurotic` — [RiptOPL](https://github.com/NathanNeurotic/RiptOPL) (OPL UDPFS adaptation & SMAP FIFO fixes)
+
+
+## PS2 Launcher (Upstream Base)
 
 **Project, launcher modifications, UI changes, and development**
 

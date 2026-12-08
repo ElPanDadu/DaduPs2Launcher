@@ -93,6 +93,23 @@ void oplRegisterShutdownCallback(oplShutdownCb_t cb)
     vmcShutdownCb = cb;
 }
 
+#define OHCI_HcControl          (*(volatile u32 *)0xBF801604)
+#define OHCI_HcCommandStatus    (*(volatile u32 *)0xBF801608)
+#define OHCI_HcInterruptDisable (*(volatile u32 *)0xBF801614)
+
+void cdvdman_usb_host_stop(void)
+{
+    if ((OHCI_HcControl & 0xC0) == 0x80) { // HCFS = UsbOperational
+        int i;
+
+        OHCI_HcInterruptDisable = ~0;
+        OHCI_HcCommandStatus = 1; // HCR
+        OHCI_HcControl = 0;
+        for (i = 0; (OHCI_HcCommandStatus & 1) && i < 1000; i++)
+            ;
+    }
+}
+
 static void oplShutdown(int poff)
 {
     u32 stat;
@@ -108,6 +125,7 @@ static void oplShutdown(int poff)
 #endif
         sceCdPowerOff(&stat);
     }
+    cdvdman_usb_host_stop();
 }
 
 //-------------------------------------------------------------------------

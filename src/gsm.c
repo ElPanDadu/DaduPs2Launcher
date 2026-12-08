@@ -17,6 +17,7 @@
 #include "include/system.h"
 #include "include/ioman.h"
 #include "include/renderman.h"
+#include "include/guigame.h"
 #include "../ee_core/include/coreconfig.h"
 
 #include "include/pggsm.h"
@@ -39,7 +40,7 @@ void InitGSMConfig(config_set_t *configSet)
     gGSMYOffset = 0;
     gGSMFIELDFix = 0;
 
-    if (configGetInt(configSet, CONFIG_ITEM_GSMSOURCE, &gGSMSource)) {
+    if (configSet != NULL && configGetInt(configSet, CONFIG_ITEM_GSMSOURCE, &gGSMSource) && gGSMSource == SETTINGS_PERGAME) {
         // Load the rest of the per-game GSM configuration, only if GSM is enabled.
         if (configGetInt(configSet, CONFIG_ITEM_ENABLEGSM, &gEnableGSM) && gEnableGSM) {
             configGetInt(configSet, CONFIG_ITEM_GSMVMODE, &gGSMVMode);
@@ -48,27 +49,20 @@ void InitGSMConfig(config_set_t *configSet)
             configGetInt(configSet, CONFIG_ITEM_GSMFIELDFIX, &gGSMFIELDFix);
         }
     } else {
-        if (configGetInt(configGame, CONFIG_ITEM_ENABLEGSM, &gEnableGSM) && gEnableGSM) {
+        gGSMSource = SETTINGS_GLOBAL;
+        if (configGame != NULL && configGetInt(configGame, CONFIG_ITEM_ENABLEGSM, &gEnableGSM) && gEnableGSM) {
             configGetInt(configGame, CONFIG_ITEM_GSMVMODE, &gGSMVMode);
             configGetInt(configGame, CONFIG_ITEM_GSMXOFFSET, &gGSMXOffset);
             configGetInt(configGame, CONFIG_ITEM_GSMYOFFSET, &gGSMYOffset);
             configGetInt(configGame, CONFIG_ITEM_GSMFIELDFIX, &gGSMFIELDFix);
+            // Allow per-game FIELD fix override even when inheriting Global GSM resolution.
+            if (configSet != NULL)
+                configGetInt(configSet, CONFIG_ITEM_GSMFIELDFIX, &gGSMFIELDFix);
         }
     }
 
-    // PS5 Global Progressive 480p Override:
-    // If the user selected Progressive 480p (gVMode == 3) in the PS5 settings,
-    // and no per-game GSM override is active, force GSM to DTV 480p progressive.
-    // predef_vmode index 6 = GS_NONINTERLACED, GS_MODE_DTV_480P, GS_FRAME
-    extern int gVMode;
-    if (gVMode == 3 && !gEnableGSM) {
-        gEnableGSM = 1;
-        gGSMVMode = 6;
-        gGSMXOffset = 0;
-        gGSMYOffset = 0;
-        gGSMFIELDFix = 0;
-        LOG("PS5 Global Override: Forcing Progressive 480p (GSM vmode 6)\n");
-    }
+    if (gGSMVMode < 0 || gGSMVMode >= 29)
+        gGSMVMode = 0;
 }
 
 int GetGSMEnabled(void)
@@ -119,6 +113,9 @@ void PrepareGSM(char *cmdline, struct GsmConfig_t *config)
     // clang-format on
     int k576p_fix, kGsDxDyOffsetSupported, fd, FIELD_fix;
     char romver[16], romverNum[5], *pROMDate;
+
+    if (gGSMVMode < 0 || gGSMVMode >= 29)
+        gGSMVMode = 0;
 
 #ifdef _DTL_T10000
     if (predef_vmode[gGSMVMode].mode == GS_MODE_DTV_576P) // There is no 576P code implemented for development TOOLs.

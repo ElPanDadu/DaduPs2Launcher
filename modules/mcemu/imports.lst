@@ -25,11 +25,9 @@ I_bdm_writeSector
 #ifdef HDD_DRIVER
 I_sceAtaDmaTransfer
 #endif
-#ifdef SMB_DRIVER
-I_smb_OpenAndX
-I_smb_ReadFile
-I_smb_WriteFile
-I_smb_Close
+#ifdef UDPFS_DRIVER
+I_udpfs_vmc_read
+I_udpfs_vmc_write
 #endif
 oplutils_IMPORTS_end
 

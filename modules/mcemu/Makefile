@@ -7,11 +7,11 @@ IOP_OBJS += device-hdd.o
 IOP_CFLAGS += -DHDD_DRIVER
 endif
 
-ifeq ($(USE_SMB),1)
-IOP_BIN  = smb_mcemu.irx
-IOP_OBJS_DIR = obj.smb/
-IOP_OBJS += device-smb.o
-IOP_CFLAGS += -DSMB_DRIVER
+ifeq ($(USE_UDPFS),1)
+IOP_BIN  = udpfs_mcemu.irx
+IOP_OBJS_DIR = obj.udpfs/
+IOP_OBJS += device-udpfs.o
+IOP_CFLAGS += -DUDPFS_DRIVER
 endif
 
 ifeq ($(USE_BDM),1)

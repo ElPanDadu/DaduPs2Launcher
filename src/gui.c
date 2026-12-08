@@ -7,6 +7,7 @@
 #include "include/opl.h"
 #include "include/gui.h"
 #include "include/renderman.h"
+#include "include/p5ui.h"
 #include "include/menusys.h"
 #include "include/fntsys.h"
 #include "include/ioman.h"
@@ -22,11 +23,13 @@
 #include "include/cheatman.h"
 #include "include/sound.h"
 #include "include/guigame.h"
+#include "include/vmode_timer.h"
 
 #include <math.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <libvux.h>
+#include <timer.h>
 
 // Last Played Auto Start
 #include <time.h>
@@ -476,7 +479,7 @@ int guiDeviceTypeToIoMode(int deviceType)
     if (deviceType == 0)
         return BDM_MODE;
     else if (deviceType == 1)
-        return ETH_MODE;
+        return UDPFS_MODE;
     else if (deviceType == 2)
         return HDD_MODE;
     else
@@ -492,7 +495,7 @@ int guiIoModeToDeviceType(int ioMode)
         case BDM_MODE3:
         case BDM_MODE4:
             return 0;
-        case ETH_MODE:
+        case UDPFS_MODE:
             return 1;
         case HDD_MODE:
             return 2;
@@ -509,7 +512,7 @@ void guiShowConfig()
     const char *deviceNames[] = {_l(_STR_BDM_GAMES), _l(_STR_NET_GAMES), _l(_STR_HDD_GAMES), _l(_STR_APPS), NULL};
     const char *deviceModes[] = {_l(_STR_OFF), _l(_STR_MANUAL), _l(_STR_AUTO), NULL};
 #ifdef PADEMU
-    const char *controllerTypes[] = {"PS2 DualShock 2", "PS3/PS4 USB", "PS3/PS4 Bluetooth", NULL};
+    const char *controllerTypes[] = {"PS2 DualShock 2", "USB Universal", "Bluetooth Dongle", NULL};
     int controllerType = 0;
 #endif
 
@@ -524,7 +527,7 @@ void guiShowConfig()
 
     diaSetInt(diaConfig, CFG_BDMCACHE, bdmCacheSize);
     diaSetInt(diaConfig, CFG_HDDCACHE, hddCacheSize);
-    diaSetInt(diaConfig, CFG_SMBCACHE, smbCacheSize);
+    diaSetInt(diaConfig, CFG_SMBCACHE, bdmCacheSize);
 
     diaSetInt(diaConfig, CFG_DEBUG, gEnableDebug);
     diaSetInt(diaConfig, CFG_PS2LOGO, gPS2Logo);
@@ -533,7 +536,7 @@ void guiShowConfig()
     diaSetInt(diaConfig, CFG_ENWRITEOP, gEnableWrite);
     diaSetInt(diaConfig, CFG_HDDSPINDOWN, gHDDSpindown);
     diaSetString(diaConfig, CFG_BDMPREFIX, gBDMPrefix);
-    diaSetString(diaConfig, CFG_ETHPREFIX, gETHPrefix);
+    diaSetString(diaConfig, CFG_ETHPREFIX, gUDPFSPrefix);
     diaSetInt(diaConfig, CFG_LASTPLAYED, gRememberLastPlayed);
     diaSetInt(diaConfig, CFG_AUTOSTARTLAST, gAutoStartLastPlayed);
     diaSetVisible(diaConfig, CFG_AUTOSTARTLAST, gRememberLastPlayed);
@@ -548,7 +551,7 @@ void guiShowConfig()
     diaSetVisible(diaConfig, BLOCKDEVICE_BUTTON, gBDMStartMode);
     diaSetEnabled(diaConfig, CFG_HDDMODE, !gEnableBdmHDD);
     diaSetInt(diaConfig, CFG_HDDMODE, gHDDStartMode);
-    diaSetInt(diaConfig, CFG_ETHMODE, gETHStartMode);
+    diaSetInt(diaConfig, CFG_ETHMODE, gUDPFSStartMode);
     diaSetInt(diaConfig, CFG_APPMODE, gAPPStartMode);
 
     int ret = diaExecuteDialog(diaConfig, -1, 1, &guiUpdater);
@@ -560,7 +563,7 @@ void guiShowConfig()
         diaGetInt(diaConfig, CFG_ENWRITEOP, &gEnableWrite);
         diaGetInt(diaConfig, CFG_HDDSPINDOWN, &gHDDSpindown);
         diaGetString(diaConfig, CFG_BDMPREFIX, gBDMPrefix, sizeof(gBDMPrefix));
-        diaGetString(diaConfig, CFG_ETHPREFIX, gETHPrefix, sizeof(gETHPrefix));
+        diaGetString(diaConfig, CFG_ETHPREFIX, gUDPFSPrefix, sizeof(gUDPFSPrefix));
         diaGetInt(diaConfig, CFG_LASTPLAYED, &gRememberLastPlayed);
         diaGetInt(diaConfig, CFG_AUTOSTARTLAST, &gAutoStartLastPlayed);
 #ifdef PADEMU
@@ -571,11 +574,10 @@ void guiShowConfig()
         diaGetInt(diaConfig, CFG_DEFDEVICE, &deviceModeIndex);
         gDefaultDevice = guiDeviceTypeToIoMode(deviceModeIndex);
         diaGetInt(diaConfig, CFG_HDDMODE, &gHDDStartMode);
-        diaGetInt(diaConfig, CFG_ETHMODE, &gETHStartMode);
+        diaGetInt(diaConfig, CFG_ETHMODE, &gUDPFSStartMode);
         diaGetInt(diaConfig, CFG_APPMODE, &gAPPStartMode);
         diaGetInt(diaConfig, CFG_BDMCACHE, &bdmCacheSize);
         diaGetInt(diaConfig, CFG_HDDCACHE, &hddCacheSize);
-        diaGetInt(diaConfig, CFG_SMBCACHE, &smbCacheSize);
 
         if (ret == BLOCKDEVICE_BUTTON)
             guiShowBlockDeviceConfig();
@@ -790,10 +792,9 @@ void guiShowNetConfig(void)
     diaSetEnabled(diaNetConfig, NETCFG_SHARE_PORT, 0);
 
     diaSetInt(diaNetConfig, NETCFG_PS2_IP_ADDR_TYPE, ps2_ip_use_dhcp);
-    diaSetInt(diaNetConfig, NETCFG_SHARE_ADDR_TYPE, gPCShareAddressIsNetBIOS);
-    diaSetVisible(diaNetConfig, NETCFG_SHARE_NB_ADDR, gPCShareAddressIsNetBIOS);
-    diaSetInt(diaNetConfig, NETCFG_SHARE_NB_ADDR, gPCShareAddressIsNetBIOS);
-    diaSetString(diaNetConfig, NETCFG_SHARE_NB_ADDR, gPCShareNBAddress);
+    diaSetInt(diaNetConfig, NETCFG_SHARE_ADDR_TYPE, 0);
+    diaSetVisible(diaNetConfig, NETCFG_SHARE_NB_ADDR, 0);
+    diaSetString(diaNetConfig, NETCFG_SHARE_NB_ADDR, "");
 
     for (i = 0; i < 4; ++i) {
         diaSetEnabled(diaNetConfig, NETCFG_PS2_IP_ADDR_0 + i, !ps2_ip_use_dhcp);
@@ -801,58 +802,38 @@ void guiShowNetConfig(void)
         diaSetEnabled(diaNetConfig, NETCFG_PS2_GATEWAY_0 + i, !ps2_ip_use_dhcp);
         diaSetEnabled(diaNetConfig, NETCFG_PS2_DNS_0 + i, !ps2_ip_use_dhcp);
 
-        diaSetVisible(diaNetConfig, NETCFG_SHARE_IP_ADDR_0 + i, !gPCShareAddressIsNetBIOS);
+        diaSetVisible(diaNetConfig, NETCFG_SHARE_IP_ADDR_0 + i, 0);
         diaSetInt(diaNetConfig, NETCFG_PS2_IP_ADDR_0 + i, ps2_ip[i]);
         diaSetInt(diaNetConfig, NETCFG_PS2_NETMASK_0 + i, ps2_netmask[i]);
         diaSetInt(diaNetConfig, NETCFG_PS2_GATEWAY_0 + i, ps2_gateway[i]);
         diaSetInt(diaNetConfig, NETCFG_PS2_DNS_0 + i, ps2_dns[i]);
-        diaSetInt(diaNetConfig, NETCFG_SHARE_IP_ADDR_0 + i, pc_ip[i]);
+        diaSetInt(diaNetConfig, NETCFG_SHARE_IP_ADDR_0 + i, 0);
     }
 
     for (i = 0; i < 3; ++i)
-        diaSetVisible(diaNetConfig, NETCFG_SHARE_IP_ADDR_DOT_0 + i, !gPCShareAddressIsNetBIOS);
+        diaSetVisible(diaNetConfig, NETCFG_SHARE_IP_ADDR_DOT_0 + i, 0);
 
-    diaSetInt(diaNetConfig, NETCFG_SHARE_PORT, gPCPort);
-    diaSetString(diaNetConfig, NETCFG_SHARE_NAME, gPCShareName);
-    diaSetString(diaNetConfig, NETCFG_SHARE_USERNAME, gPCUserName);
-    diaSetString(diaNetConfig, NETCFG_SHARE_PASSWORD, gPCPassword);
+    diaSetInt(diaNetConfig, NETCFG_SHARE_PORT, 0);
+    diaSetString(diaNetConfig, NETCFG_SHARE_NAME, "");
+    diaSetString(diaNetConfig, NETCFG_SHARE_USERNAME, "");
+    diaSetString(diaNetConfig, NETCFG_SHARE_PASSWORD, "");
     diaSetInt(diaNetConfig, NETCFG_ETHOPMODE, gETHOpMode);
 
-    // Update the spacer item between the OK and reconnect buttons (See dialogs.c).
-    if (gNetworkStartup == 0) {
-        diaSetLabel(diaNetConfig, NETCFG_OK, _l(_STR_OK));
-        diaSetVisible(diaNetConfig, NETCFG_RECONNECT, 1);
-    } else if (gNetworkStartup >= ERROR_ETH_SMB_CONN) {
-        diaSetLabel(diaNetConfig, NETCFG_OK, _l(_STR_RECONNECT));
-        diaSetVisible(diaNetConfig, NETCFG_RECONNECT, 0);
-    } else {
-        diaSetLabel(diaNetConfig, NETCFG_OK, _l(_STR_OK));
-        diaSetVisible(diaNetConfig, NETCFG_RECONNECT, 0);
-    }
+    diaSetLabel(diaNetConfig, NETCFG_OK, _l(_STR_OK));
+    diaSetVisible(diaNetConfig, NETCFG_RECONNECT, 0);
 
     int result = diaExecuteDialog(diaNetConfig, -1, 1, &netConfigUpdater);
     if (result) {
         // Store values
         diaGetInt(diaNetConfig, NETCFG_PS2_IP_ADDR_TYPE, &ps2_ip_use_dhcp);
-        diaGetInt(diaNetConfig, NETCFG_SHARE_ADDR_TYPE, &gPCShareAddressIsNetBIOS);
-        diaGetString(diaNetConfig, NETCFG_SHARE_NB_ADDR, gPCShareNBAddress, sizeof(gPCShareNBAddress));
 
         for (i = 0; i < 4; ++i) {
             diaGetInt(diaNetConfig, NETCFG_PS2_IP_ADDR_0 + i, &ps2_ip[i]);
             diaGetInt(diaNetConfig, NETCFG_PS2_NETMASK_0 + i, &ps2_netmask[i]);
             diaGetInt(diaNetConfig, NETCFG_PS2_GATEWAY_0 + i, &ps2_gateway[i]);
             diaGetInt(diaNetConfig, NETCFG_PS2_DNS_0 + i, &ps2_dns[i]);
-            diaGetInt(diaNetConfig, NETCFG_SHARE_IP_ADDR_0 + i, &pc_ip[i]);
         }
         diaGetInt(diaNetConfig, NETCFG_ETHOPMODE, &gETHOpMode);
-
-        diaGetInt(diaNetConfig, NETCFG_SHARE_PORT, &gPCPort);
-        diaGetString(diaNetConfig, NETCFG_SHARE_NAME, gPCShareName, sizeof(gPCShareName));
-        diaGetString(diaNetConfig, NETCFG_SHARE_USERNAME, gPCUserName, sizeof(gPCUserName));
-        diaGetString(diaNetConfig, NETCFG_SHARE_PASSWORD, gPCPassword, sizeof(gPCPassword));
-
-        if (result == NETCFG_RECONNECT && gNetworkStartup < ERROR_ETH_SMB_CONN)
-            gNetworkStartup = ERROR_ETH_SMB_LOGON;
 
         applyConfig(-1, -1, 0);
     }
@@ -936,7 +917,7 @@ void guiShowControllerConfig(void)
     const char *selectButtons[] = {_l(_STR_CIRCLE), _l(_STR_CROSS), NULL};
     const char *sensitivity[] = {_l(_STR_LOW), _l(_STR_MEDIUM), _l(_STR_HIGH), NULL};
 #ifdef PADEMU
-    const char *controllerTypes[] = {"PS2 DualShock 2", "PS3/PS4 USB", "PS3/PS4 Bluetooth", NULL};
+    const char *controllerTypes[] = {"PS2 DualShock 2", "USB Universal", "Bluetooth Dongle", NULL};
     int controllerType = 0;
 #endif
 
@@ -1053,19 +1034,16 @@ static void guiHandleOp(struct gui_update_t *item)
 
             item->menu.menu->submenu = *item->menu.subMenu;
 
-            if (wasEmpty) { // first subitem in list
+            if (wasEmpty || item->submenu.selected) { // first subitem, last played, or preserved focus
                 item->menu.menu->current = result;
                 item->menu.menu->pagestart = result;
-            } else if (item->submenu.selected) { // remember last played game feature
-                item->menu.menu->current = result;
-                item->menu.menu->pagestart = result;
-                if (item->submenu.selected == 1 && !gPS5Mode) {
-                    item->menu.menu->remindLast = 1;
+            }
+            if (item->submenu.selected == 2 || (item->submenu.selected == 1 && !gPS5Mode)) {
+                item->menu.menu->remindLast = 1;
 
-                    // Last Played Auto Start
-                    if ((gAutoStartLastPlayed) && !(KeyPressedOnce))
-                        DisableCron = 0; // Release Auto Start Last Played counter
-                }
+                // Last Played Auto Start
+                if (item->submenu.selected == 1 && !gPS5Mode && (gAutoStartLastPlayed) && !(KeyPressedOnce))
+                    DisableCron = 0; // Release Auto Start Last Played counter
             }
 
             break;
@@ -1076,7 +1054,8 @@ static void guiHandleOp(struct gui_update_t *item)
                 break;
 
             menuSetSelectedItem(item->menu.menu);
-            screenHandler = &screenHandlers[GUI_SCREEN_MAIN];
+            if (!gPS5Mode || screenHandler == NULL || screenHandler == &screenHandlers[GUI_SCREEN_MENU])
+                screenHandler = &screenHandlers[GUI_SCREEN_MAIN];
             break;
 
         case GUI_OP_CLEAR_SUBMENU:
@@ -1163,13 +1142,26 @@ static void guiDrawBusy(int alpha)
 
 static void guiRenderGreeting(int alpha)
 {
-    // Draw pure black boot screen fading away
-    u64 mycolor = GS_SETREG_RGBA(0x00, 0x00, 0x00, alpha);
-    rmDrawRect(0, 0, screenWidth, screenHeight, mycolor);
+    if (p5SkinIsPersona5()) {
+        u64 redCol = GS_SETREG_RGBA(0xB4, 0x00, 0x10, alpha);
+        u64 blkCol = GS_SETREG_RGBA(0x0A, 0x0A, 0x0A, alpha);
+        u64 whtCol = GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, alpha);
+
+        /* Persona 5 crimson/ink diagonal boot splash */
+        rmDrawRect(0, 0, screenWidth, screenHeight, redCol);
+        rmDrawQuadColor(0.0f, 0.0f, 380.0f, 0.0f, 0.0f, 480.0f, 230.0f, 480.0f, blkCol);
+        rmDrawQuadColor(376.0f, 0.0f, 392.0f, 0.0f, 226.0f, 480.0f, 242.0f, 480.0f, whtCol);
+        p5DrawStar(516.0f, 128.0f, 88.0f, 38.0f, (float)guiFrameId * 0.02f, blkCol);
+        p5DrawStar(516.0f, 128.0f, 64.0f, 28.0f, (float)guiFrameId * 0.02f + 0.1f, whtCol);
+        p5DrawStar(516.0f, 128.0f, 42.0f, 18.0f, (float)guiFrameId * 0.02f + 0.2f, redCol);
+    } else {
+        /* Classic PS5 pure black boot screen fading away */
+        rmDrawRect(0, 0, screenWidth, screenHeight, GS_SETREG_RGBA(0x00, 0x00, 0x00, alpha));
+    }
 
     GSTEXTURE *logo = thmGetTexture(LOGO_PICTURE);
     if (logo) {
-        mycolor = GS_SETREG_RGBA(0x80, 0x80, 0x80, alpha);
+        u64 mycolor = GS_SETREG_RGBA(0x80, 0x80, 0x80, alpha);
         rmDrawPixmap(logo, screenWidth >> 1, screenHeight >> 1, ALIGN_CENTER, logo->Width * 3 / 10, logo->Height * 3 / 10, SCALING_RATIO, mycolor);
     }
 }
@@ -1340,7 +1332,8 @@ u8 gPS5BgColorB = 0;
 void guiDrawBGPlasma()
 {
     if (gPS5Mode) {
-        rmDrawRectPrecise(0, 0, screenWidth, screenHeight, GS_SETREG_RGBA(0, 0, 0, 0x80));
+        rmDrawRectPrecise(0, 0, screenWidth, screenHeight,
+                          p5SkinIsPersona5() ? P5_COL_CRIMSON : GS_SETREG_RGBA(0x00, 0x00, 0x00, 0x80));
         return;
     }
 
@@ -1551,6 +1544,9 @@ static void guiDrawOverlays()
 
 static void guiReadPads()
 {
+    if (gPS5Mode)
+        ps5PollXboxNavigation();
+
     if (readPads())
         guiInactiveFrames = 0;
     else
@@ -1564,6 +1560,27 @@ static void guiShow()
     // is there a transmission effect going on or are
     // we in a normal rendering state?
     if (screenHandlerTarget) {
+        if (gPS5Mode && p5SkinIsPersona5()) {
+            const u8 p5_frames = P5_TRANS_DURATION_FRAMES;
+            const u8 swap_frame = 6; /* Matches 0.36 split where slash covers 100% of frame */
+            float progress = (float)(transIndex + 1) / (float)p5_frames;
+            int dir = (screenHandlerTarget == &screenHandlers[GUI_SCREEN_GAME_MENU]) ? 1 : -1;
+
+            if (transIndex < swap_frame)
+                screenHandler->renderScreen();
+            else
+                screenHandlerTarget->renderScreen();
+
+            p5TransitionDrawSlash(progress, dir, guiFrameId);
+
+            transIndex++;
+            if (transIndex >= p5_frames) {
+                screenHandler = screenHandlerTarget;
+                screenHandlerTarget = NULL;
+            }
+            return;
+        }
+
         u8 alpha;
         const u8 transition_frames = 26;
         if (transIndex < (transition_frames / 2)) {
@@ -1723,11 +1740,13 @@ int guiMsgBox(const char *text, int addAccept, struct UIItem *ui)
     sfxPlay(SFX_MESSAGE);
 
     while (!terminate) {
+        extern int gPS5Mode;
         guiStartFrame();
 
+        if (gPS5Mode)
+            ps5PollXboxNavigation();
         readPads();
 
-        extern int gPS5Mode;
         if (gPS5Mode) {
             if (addAccept) {
                 if (getKeyOn(KEY_LEFT) || getKeyOn(KEY_RIGHT))
@@ -1787,17 +1806,16 @@ int guiMsgBox(const char *text, int addAccept, struct UIItem *ui)
             int bodyY = dlgY + topPad;
             int buttonY = dlgY + dlgH - bottomPad;
 
-            rmDrawRoundedRect(dlgX - 1, dlgY - 1, dlgW + 2, dlgH + 2, 8, GS_SETREG_RGBA(0x30, 0x30, 0x30, 0x80));
-            rmDrawRoundedRect(dlgX, dlgY, dlgW, dlgH, 7, GS_SETREG_RGBA(0x08, 0x08, 0x08, 0xFA));
+            p5DrawJaggedPanel(dlgX, dlgY, dlgW, dlgH, 0);
 
-            fntRenderString(gTheme->fonts[0], textX, bodyY, ALIGN_LEFT, textW, bodyLines * MENU_ITEM_HEIGHT, bodyText, GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80));
+            fntRenderString(gTheme->fonts[0], textX, bodyY, ALIGN_LEFT, textW, bodyLines * MENU_ITEM_HEIGHT, bodyText, P5_COL_WHITE);
             if (addAccept) {
-                int yesX = dlgX + dlgW - 152;
-                int noX = dlgX + dlgW - 76;
-                fntRenderString(ps5ConfirmFocus ? thmGetPS5SemiBoldFont() : gTheme->fonts[0], yesX, buttonY, ALIGN_CENTER | ALIGN_VCENTER, 0, 0, "Yes", ps5ConfirmFocus ? GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80) : GS_SETREG_RGBA(0x78, 0x78, 0x78, 0x70));
-                fntRenderString(!ps5ConfirmFocus ? thmGetPS5SemiBoldFont() : gTheme->fonts[0], noX, buttonY, ALIGN_CENTER | ALIGN_VCENTER, 0, 0, "No", !ps5ConfirmFocus ? GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80) : GS_SETREG_RGBA(0x78, 0x78, 0x78, 0x70));
+                int yesX = dlgX + dlgW - 156;
+                int noX = dlgX + dlgW - 68;
+                p5DrawChoiceButton(thmGetPS5SemiBoldFont(), yesX, buttonY, "YES", ps5ConfirmFocus);
+                p5DrawChoiceButton(thmGetPS5SemiBoldFont(), noX, buttonY, "NO", !ps5ConfirmFocus);
             } else {
-                fntRenderString(thmGetPS5SemiBoldFont(), dlgX + dlgW - 42, buttonY, ALIGN_CENTER | ALIGN_VCENTER, 0, 0, "Close", GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80));
+                p5DrawChoiceButton(thmGetPS5SemiBoldFont(), dlgX + dlgW - 64, buttonY, "OK", 1);
             }
 
         } else {
@@ -1853,10 +1871,14 @@ void guiRenderTextScreen(const char *message)
 
     if (gPS5Mode) {
         int waitFont = thmGetPS5SemiBoldFont();
-        rmDrawRect(0, 0, screenWidth, screenHeight, GS_SETREG_RGBA(0, 0, 0, 0xFF));
-        rmDrawRoundedRect((screenWidth - 360) / 2 - 1, (screenHeight - 120) / 2 - 1, 362, 122, 8, GS_SETREG_RGBA(0x30, 0x30, 0x30, 0x80));
-        rmDrawRoundedRect((screenWidth - 360) / 2, (screenHeight - 120) / 2, 360, 120, 7, GS_SETREG_RGBA(0x08, 0x08, 0x08, 0xFA));
-        fntRenderString(waitFont, screenWidth >> 1, screenHeight >> 1, ALIGN_CENTER | ALIGN_VCENTER, 0, 0, message, GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80));
+        p5DrawBackdrop(P5_BG_SETTINGS, guiFrameId);
+        p5DrawJaggedPanel((screenWidth - 380) / 2, (screenHeight - 116) / 2, 380, 116, 0);
+        if (p5SkinIsPersona5()) {
+            p5DrawStar((float)((screenWidth - 380) / 2 + 28), (float)(screenHeight >> 1), 10.0f, 4.4f, (float)guiFrameId * 0.14f, P5_COL_GOLD);
+            fntRenderString(waitFont, (screenWidth >> 1) + 10, screenHeight >> 1, ALIGN_CENTER | ALIGN_VCENTER, 0, 0, message, P5_COL_WHITE);
+        } else {
+            fntRenderString(waitFont, screenWidth >> 1, screenHeight >> 1, ALIGN_CENTER | ALIGN_VCENTER, 0, 0, message, P5_COL_WHITE);
+        }
     } else {
         guiShow();
         rmDrawRect(0, 0, screenWidth, screenHeight, gColDarker);
@@ -1893,11 +1915,13 @@ int guiConfirmVideoModeChange(void)
     sfxPlay(SFX_MESSAGE);
 
     while (!terminate) {
+        extern int gPS5Mode;
         guiStartFrame();
 
+        if (gPS5Mode)
+            ps5PollXboxNavigation();
         readPads();
 
-        extern int gPS5Mode;
         if (gPS5Mode) {
             if (getKeyOn(KEY_LEFT) || getKeyOn(KEY_RIGHT)) {
                 sfxPlay(SFX_CURSOR);
@@ -1947,17 +1971,13 @@ int guiConfirmVideoModeChange(void)
             int textX = dlgX + 24;
             int buttonY = dlgY + dlgH - bottomPad;
 
-            rmDrawRoundedRect(dlgX - 1, dlgY - 1, dlgW + 2, dlgH + 2, 8, GS_SETREG_RGBA(0x30, 0x30, 0x30, 0x80));
-            rmDrawRoundedRect(dlgX, dlgY, dlgW, dlgH, 7, GS_SETREG_RGBA(0x08, 0x08, 0x08, 0xFA));
+            p5DrawJaggedPanel(dlgX, dlgY, dlgW, dlgH, 0);
 
-            fntRenderString(gTheme->fonts[0], textX, dlgY + titleY, ALIGN_LEFT, 0, 0, "Change video output now?", GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80));
-            fntRenderString(gTheme->fonts[0], textX, dlgY + bodyY, ALIGN_LEFT, textW, bodyLines * MENU_ITEM_HEIGHT, bodyText, GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x60));
+            fntRenderString(thmGetPS5SemiBoldFont(), textX, dlgY + titleY, ALIGN_LEFT, 0, 0, "Change video output now?", P5_COL_WHITE);
+            fntRenderString(gTheme->fonts[0], textX, dlgY + bodyY, ALIGN_LEFT, textW, bodyLines * MENU_ITEM_HEIGHT, bodyText, P5_COL_MUTED);
 
-            u64 yesColor = focusYes ? GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80) : GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x24);
-            u64 cancelColor = !focusYes ? GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80) : GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x24);
-
-            fntRenderString(focusYes ? thmGetPS5SemiBoldFont() : gTheme->fonts[0], dlgX + dlgW - 140, buttonY, ALIGN_CENTER | ALIGN_VCENTER, 0, 0, "Yes", yesColor);
-            fntRenderString(!focusYes ? thmGetPS5SemiBoldFont() : gTheme->fonts[0], dlgX + dlgW - 62, buttonY, ALIGN_CENTER | ALIGN_VCENTER, 0, 0, "Cancel", cancelColor);
+            p5DrawChoiceButton(thmGetPS5SemiBoldFont(), dlgX + dlgW - 156, buttonY, "YES", focusYes);
+            p5DrawChoiceButton(thmGetPS5SemiBoldFont(), dlgX + dlgW - 64, buttonY, "NO", !focusYes);
         } else {
             rmDrawRect(0, 0, screenWidth, screenHeight, gColDarker);
 
@@ -1979,6 +1999,11 @@ int guiConfirmVideoModeChange(void)
     else
         sfxPlay(SFX_CONFIRM);
 
+    {
+        extern int gPS5Mode;
+        if (gPS5Mode)
+            ps5PollXboxNavigation();
+    }
     readPads();
 
     return terminate - 1;
@@ -1986,42 +2011,68 @@ int guiConfirmVideoModeChange(void)
 
 int guiConfirmVideoMode(void)
 {
-    clock_t timeEnd;
+    u64 startTicks;
+    u64 timeoutTicks = MSec2TimerBusClock(OPL_VMODE_CHANGE_CONFIRMATION_TIMEOUT_MS);
+    u64 graceTicks = MSec2TimerBusClock(VMODE_CONFIRM_GRACE_MS);
+    u64 ticksPerSec = MSec2TimerBusClock(1000);
     int terminate = 0;
-    int focusYes = 1; // Default to Yes focused
+    int focusYes = 0; // Default to NO so a black screen can never accidentally confirm
+
+    if (!rmIsModeReady()) {
+        sfxPlay(SFX_CANCEL);
+        return 0;
+    }
 
     sfxPlay(SFX_MESSAGE);
 
-    timeEnd = clock() + 10000 * (CLOCKS_PER_SEC / 1000);
+    // Sync pad state so buttons held from the previous prompt cannot fire an immediate edge
+    {
+        extern int gPS5Mode;
+        if (gPS5Mode)
+            ps5PollXboxNavigation();
+    }
+    readPads();
+
+    startTicks = GetTimerSystemTime();
     while (!terminate) {
+        extern int gPS5Mode;
+        u64 nowTicks;
+        int inGrace;
+
         guiStartFrame();
 
+        if (gPS5Mode)
+            ps5PollXboxNavigation();
         readPads();
 
-        extern int gPS5Mode;
-        if (gPS5Mode) {
-            if (getKeyOn(KEY_LEFT) || getKeyOn(KEY_RIGHT)) {
-                sfxPlay(SFX_CURSOR);
-                focusYes = !focusYes;
-            }
-            if (getKeyOn(KEY_CROSS) || getKeyOn(gSelectButton)) {
-                if (focusYes) {
-                    terminate = 2; // Accept
-                } else {
+        nowTicks = GetTimerSystemTime();
+        inGrace = vmodeTimerInGracePeriod(startTicks, nowTicks, graceTicks);
+
+        if (!inGrace) {
+            if (gPS5Mode) {
+                if (getKeyOn(KEY_LEFT) || getKeyOn(KEY_RIGHT)) {
+                    sfxPlay(SFX_CURSOR);
+                    focusYes = !focusYes;
+                }
+                if (getKeyOn(KEY_CROSS) || getKeyOn(gSelectButton)) {
+                    if (focusYes) {
+                        terminate = 2; // Accept
+                    } else {
+                        terminate = 1; // Cancel
+                    }
+                } else if (getKeyOn(KEY_CIRCLE) || getKeyOn(KEY_TRIANGLE)) {
                     terminate = 1; // Cancel
                 }
-            } else if (getKeyOn(KEY_CIRCLE)) {
-                terminate = 1; // Cancel
+            } else {
+                if (getKeyOn(gSelectButton == KEY_CIRCLE ? KEY_CROSS : KEY_CIRCLE))
+                    terminate = 1;
+                else if (getKeyOn(gSelectButton))
+                    terminate = 2;
             }
-        } else {
-            if (getKeyOn(gSelectButton == KEY_CIRCLE ? KEY_CROSS : KEY_CIRCLE))
-                terminate = 1;
-            else if (getKeyOn(gSelectButton))
-                terminate = 2;
         }
 
         // If the user fails to respond within the timeout period, deem it as a cancel operation.
-        if (clock() > timeEnd)
+        if (vmodeTimerExpired(startTicks, nowTicks, timeoutTicks))
             terminate = 1;
 
         guiShow();
@@ -2046,9 +2097,7 @@ int guiConfirmVideoMode(void)
             }
 
             char timerStr[64];
-            int secondsLeft = (int)((timeEnd - clock()) / CLOCKS_PER_SEC + 1);
-            if (secondsLeft < 0)
-                secondsLeft = 0;
+            int secondsLeft = vmodeTimerSecondsLeft(startTicks, nowTicks, timeoutTicks, ticksPerSec);
             snprintf(timerStr, sizeof(timerStr), "Reverting in %d seconds...", secondsLeft);
 
             int topPad = 28;
@@ -2063,17 +2112,13 @@ int guiConfirmVideoMode(void)
             int textX = dlgX + 24;
             int buttonY = dlgY + dlgH - bottomPad;
 
-            rmDrawRoundedRect(dlgX - 1, dlgY - 1, dlgW + 2, dlgH + 2, 8, GS_SETREG_RGBA(0x30, 0x30, 0x30, 0x80));
-            rmDrawRoundedRect(dlgX, dlgY, dlgW, dlgH, 7, GS_SETREG_RGBA(0x08, 0x08, 0x08, 0xFA));
+            p5DrawJaggedPanel(dlgX, dlgY, dlgW, dlgH, 0);
 
-            fntRenderString(gTheme->fonts[0], textX, dlgY + bodyY, ALIGN_LEFT, textW, bodyLines * MENU_ITEM_HEIGHT, bodyText, GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80));
-            fntRenderString(gTheme->fonts[0], textX, dlgY + timerY, ALIGN_LEFT, textW, MENU_ITEM_HEIGHT, timerStr, GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x3C));
+            fntRenderString(thmGetPS5SemiBoldFont(), textX, dlgY + bodyY, ALIGN_LEFT, textW, bodyLines * MENU_ITEM_HEIGHT, bodyText, P5_COL_WHITE);
+            fntRenderString(gTheme->fonts[0], textX, dlgY + timerY, ALIGN_LEFT, textW, MENU_ITEM_HEIGHT, timerStr, P5_COL_CYAN);
 
-            u64 yesColor = focusYes ? GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80) : GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x24);
-            u64 noColor = !focusYes ? GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80) : GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x24);
-
-            fntRenderString(focusYes ? thmGetPS5SemiBoldFont() : gTheme->fonts[0], dlgX + dlgW - 140, buttonY, ALIGN_CENTER | ALIGN_VCENTER, 0, 0, "Yes", yesColor);
-            fntRenderString(!focusYes ? thmGetPS5SemiBoldFont() : gTheme->fonts[0], dlgX + dlgW - 62, buttonY, ALIGN_CENTER | ALIGN_VCENTER, 0, 0, "No", noColor);
+            p5DrawChoiceButton(thmGetPS5SemiBoldFont(), dlgX + dlgW - 156, buttonY, "YES", focusYes);
+            p5DrawChoiceButton(thmGetPS5SemiBoldFont(), dlgX + dlgW - 64, buttonY, "NO", !focusYes);
 
         } else {
             rmDrawRect(0, 0, screenWidth, screenHeight, gColDarker);
@@ -2095,6 +2140,13 @@ int guiConfirmVideoMode(void)
     if (terminate == 2) {
         sfxPlay(SFX_CONFIRM);
     }
+
+    {
+        extern int gPS5Mode;
+        if (gPS5Mode)
+            ps5PollXboxNavigation();
+    }
+    readPads();
 
     return terminate - 1;
 }

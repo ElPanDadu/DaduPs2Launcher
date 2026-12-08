@@ -383,10 +383,13 @@ int readPads()
         rslt |= readPad(&pad_data[i], i);
     }
 #ifdef PADEMU
-    if (gPS5ControllerLogVisible && gPS5ControllerLogNavTestEnabled && gPS5ControllerLogBridgePadData != 0)
+    if (gPS5ControllerLogVisible && gPS5ControllerLogNavTestEnabled && gPS5ControllerLogBridgePadData != 0) {
         setControllerState(2, PAD_CONTROLLER_SOURCE_XBOX, gPS5ControllerLogBridgePadData);
-    else if (gPS5XboxNavEnabled && gPS5XboxNavPadData != 0)
+        rslt = 1;
+    } else if (gPS5XboxNavEnabled && gPS5XboxNavPadData != 0) {
         setControllerState(2, PAD_CONTROLLER_SOURCE_XBOX, gPS5XboxNavPadData);
+        rslt = 1;
+    }
 #endif
     mergeControllerStates();
 

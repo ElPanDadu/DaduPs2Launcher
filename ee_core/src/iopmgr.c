@@ -120,20 +120,33 @@ static void ResetIopSpecial(const char *args, unsigned int arglen)
 #define PADEMU_ARG
 #endif
     if (config->GameMode == BDM_USB_MODE PADEMU_ARG) {
-        LoadOPLModule(OPL_MODULE_ID_USBD, 0, 11, "thpri=2,3");
+        if (config->GameMode == BDM_USB_MODE)
+            LoadOPLModule(OPL_MODULE_ID_USBD, 0, 11, "thpri=2,3");
+        else
+            LoadOPLModule(OPL_MODULE_ID_USBD, 0, 12, "thpri=24,25");
     }
 
     switch (config->GameMode) {
         case BDM_USB_MODE:
             LoadOPLModule(OPL_MODULE_ID_USBMASSBD, 0, 0, NULL);
             break;
-        case ETH_MODE:
-#ifndef __LOAD_DEBUG_MODULES
-            LoadOPLModule(OPL_MODULE_ID_SMSTCPIP, 0, 0, NULL);
-            LoadOPLModule(OPL_MODULE_ID_SMAP, 0, g_ipconfig_len, g_ipconfig);
-#endif
-            LoadOPLModule(OPL_MODULE_ID_SMBINIT, 0, 0, NULL);
+        case UDPFS_MODE: {
+            char udpfs_ip_arg[24];
+            int udpfs_ip_len = 0;
+
+            udpfs_ip_arg[0] = 'i';
+            udpfs_ip_arg[1] = 'p';
+            udpfs_ip_arg[2] = '=';
+            _strcpy(udpfs_ip_arg + 3, config->g_ps2_ip[0] ? config->g_ps2_ip : "192.168.1.10");
+            while (udpfs_ip_arg[udpfs_ip_len] != '\0' && udpfs_ip_len < (int)sizeof(udpfs_ip_arg) - 1)
+                udpfs_ip_len++;
+            udpfs_ip_len++;
+
+            LoadOPLModule(OPL_MODULE_ID_UDPFS_SMAP, 0, 0, NULL);
+            LoadOPLModule(OPL_MODULE_ID_UDPFS_MINISTACK, 0, udpfs_ip_len, udpfs_ip_arg);
+            LoadOPLModule(OPL_MODULE_ID_UDPFS_FHI, 0, 0, NULL);
             break;
+        }
         case HDD_MODE:
             break;
         case BDM_ILK_MODE:
@@ -195,10 +208,40 @@ int New_Reset_Iop(const char *arg, int arglen)
 
 #ifdef PADEMU
     if (iop_reboot_count >= 2 && config->EnablePadEmuOp) {
-        char args_for_pademu[8];
+        static const char hex_chars[16] = "0123456789ABCDEF";
+        char args_for_pademu[74];
+        int p = 9;
+        int i;
+        u32 v;
+
         memcpy(args_for_pademu, &config->PadEmuSettings, 4);
         memcpy(args_for_pademu + 4, &config->PadMacroSettings, 4);
-        LoadOPLModule(OPL_MODULE_ID_PADEMU, 0, sizeof(args_for_pademu), args_for_pademu);
+        args_for_pademu[8] = '\0';
+        args_for_pademu[p++] = 'R';
+        args_for_pademu[p++] = '2';
+        args_for_pademu[p++] = ':';
+
+        v = config->PadRemapLo;
+        for (i = 7; i >= 0; i--)
+            args_for_pademu[p++] = hex_chars[(v >> (i * 4)) & 0x0F];
+
+        v = config->PadRemapHi;
+        for (i = 7; i >= 0; i--)
+            args_for_pademu[p++] = hex_chars[(v >> (i * 4)) & 0x0F];
+
+        args_for_pademu[p++] = config->BtPairedValid ? '1' : '0';
+
+        for (i = 0; i < 6; i++) {
+            args_for_pademu[p++] = hex_chars[(config->BtPairedAddr[i] >> 4) & 0x0F];
+            args_for_pademu[p++] = hex_chars[config->BtPairedAddr[i] & 0x0F];
+        }
+        for (i = 0; i < 16; i++) {
+            args_for_pademu[p++] = hex_chars[(config->BtPairedKey[i] >> 4) & 0x0F];
+            args_for_pademu[p++] = hex_chars[config->BtPairedKey[i] & 0x0F];
+        }
+        args_for_pademu[p++] = '\0';
+
+        LoadOPLModule(OPL_MODULE_ID_PADEMU, 0, p, args_for_pademu);
     }
 #endif
 

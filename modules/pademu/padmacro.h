@@ -19,6 +19,19 @@ enum PadMacroAxes {
 void padMacroInit(u32 padMacroSettings);
 
 /**
+ * Initialize button remapping table from packed 4-bit nibbles.
+ * remapLo holds target DS2 bit (0..15) for source bits 0..7;
+ * remapHi holds target DS2 bit (0..15) for source bits 8..15.
+ * (0, 0) or (0x76543210, 0xFEDCBA98) leaves mapping as identity.
+ */
+void padRemapInit(u32 remapLo, u32 remapHi);
+
+/**
+ * Apply configured button remapping to both digital bits and analog pressures.
+ */
+void padRemapApply(struct ds2report *rep);
+
+/**
  * React to button presses so the macro settings can be changed
  * @param rep DS2 controller report
  * @param special_button Is the "special button" pressed (e.g. PS button on DS3 controller)

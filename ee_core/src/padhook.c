@@ -152,8 +152,9 @@ static void IGR_Thread(void *arg)
     // Re-Init RPC & CMD
     SifInitRpc(0);
 
-    // If Pad Combo is Start + Select then Return to Home, else if Pad Combo is UP then take IGS
-    if ((Pad_Data.combo_type == IGR_COMBO_START_SELECT)
+    // If Pad Combo is Start + Select then Return to Home, Reboot then Exit(0), else if Pad Combo is UP then take IGS
+    if ((Pad_Data.combo_type == IGR_COMBO_START_SELECT) ||
+        (Pad_Data.combo_type == IGR_COMBO_REBOOT)
 #ifdef IGS
         || ((Pad_Data.combo_type == IGR_COMBO_UP) && (config->EnableGSMOp))
 #endif
@@ -245,6 +246,9 @@ static void IGR_Thread(void *arg)
         LoadFileExit();
         SifExitRpc();
 
+        if (Pad_Data.combo_type == IGR_COMBO_REBOOT)
+            Exit(0);
+
         IGR_Exit(0);
     } else {
         if (EnableDebug)
@@ -304,9 +308,10 @@ static int IGR_Intc_Handler(int cause)
 
             // Combo R1 + L1 + R2 + L2
             if (pad_pos_combo1 == IGR_COMBO_R1_L1_R2_L2) {
-                // Combo Start + Select, R3 + L3 or UP
+                // Combo Start + Select, R3 + L3, Reboot or UP
                 if ((pad_pos_combo2 == IGR_COMBO_START_SELECT) || // Start + Select combo, so reset
-                    (pad_pos_combo2 == IGR_COMBO_R3_L3)           // R3 + L3 combo, so poweroff
+                    (pad_pos_combo2 == IGR_COMBO_R3_L3) ||        // R3 + L3 combo, so poweroff
+                    (pad_pos_combo2 == IGR_COMBO_REBOOT)          // XInput R2+L2+R1+L1+Xbox Guide, so full console reboot
 #ifdef IGS
                     || ((pad_pos_combo2 == IGR_COMBO_UP) && (config->EnableGSMOp)) // UP combo, so take IGS
 #endif

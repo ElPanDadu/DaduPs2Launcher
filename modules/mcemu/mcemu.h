@@ -113,9 +113,8 @@ typedef struct _McImageSpec
     pfs_blocks blocks[10]; /* Vmc file Pfs inode blocks */
 #endif
 
-#ifdef SMB_DRIVER
-    char fname[64]; /* Vmc file name (memorycard?.bin) */
-    u16 fid;        /* SMB Vmc file id */
+#ifdef UDPFS_DRIVER
+    int fd; /* UDPFS VMC server handle */
 #endif
 
     int flags;    /* Memory Card Flags */

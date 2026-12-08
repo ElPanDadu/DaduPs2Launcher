@@ -350,18 +350,32 @@ static hci_information_t bt_version; // bt adapter version information
 static u8 bt_features[8];            // bt adapter supported features
 
 static u8 hci_buf[MAX_BUFFER_SIZE] __attribute((aligned(4))) = {0};
-static u8 l2cap_buf[MAX_BUFFER_SIZE + 32] __attribute((aligned(4))) = {0};
+static u8 l2cap_buf[MAX_BUFFER_SIZE + 64] __attribute((aligned(4))) = {0};
 static u8 hci_cmd_buf[MAX_BUFFER_SIZE] __attribute((aligned(4))) = {0};
-static u8 l2cap_cmd_buf[MAX_BUFFER_SIZE + 32] __attribute((aligned(4))) = {0};
+static u8 l2cap_cmd_buf[MAX_BUFFER_SIZE + 64] __attribute((aligned(4))) = {0};
+
+static u8 bt_paired_valid = 0;
+static u8 bt_paired_addr[6] = {0};
+static u8 bt_paired_key[16] = {0};
+static u8 bt_ssp_pairing_active = 0;
+static u8 bt_ssp_target_addr[6] = {0};
+static bt_scan_results_t bt_scan_results;
 
 static u8 identifier;
 static u8 g_press_emu;
 static u8 disable_fake = 0;
 
+#define BT_SDP_MAX_LEN 1024
+static u8 sdp_attr_buf[BT_SDP_MAX_LEN];
+static u16 sdp_attr_len = 0;
+static u16 sdp_txid = 1;
+static int sdp_active_pad = -1;
+
 static ds34bt_pad_t ds34pad[MAX_PADS];
 
 static void hci_event_cb(int resultCode, int bytes, void *arg);
 static void l2cap_event_cb(int resultCode, int bytes, void *arg);
+static int HID_command(u16 handle, u16 scid, u8 *data, u8 length, int pad);
 
 static void ds34pad_init();
 
@@ -516,21 +530,201 @@ static int hci_read_local_supported_features()
     return HCI_Command(3, hci_cmd_buf);
 }
 
+static int hci_set_event_mask(void)
+{
+    hci_cmd_buf[0] = HCI_OCF_SET_EVENT_MASK;
+    hci_cmd_buf[1] = HCI_OGF_CTRL_BBAND;
+    hci_cmd_buf[2] = 0x08;
+    hci_cmd_buf[3] = 0xFF;
+    hci_cmd_buf[4] = 0xFF;
+    hci_cmd_buf[5] = 0xFF;
+    hci_cmd_buf[6] = 0xFF;
+    hci_cmd_buf[7] = 0xFF;
+    hci_cmd_buf[8] = 0xFF;
+    hci_cmd_buf[9] = 0xFF;
+    hci_cmd_buf[10] = 0x00;
+
+    return HCI_Command(11, hci_cmd_buf);
+}
+
+static int hci_write_simple_pairing_mode(u8 mode)
+{
+    hci_cmd_buf[0] = HCI_OCF_WRITE_SIMPLE_PAIRING_MODE;
+    hci_cmd_buf[1] = HCI_OGF_CTRL_BBAND;
+    hci_cmd_buf[2] = 0x01;
+    hci_cmd_buf[3] = mode;
+
+    return HCI_Command(4, hci_cmd_buf);
+}
+
+static int hci_inquiry(void)
+{
+    hci_cmd_buf[0] = HCI_OCF_INQUIRY;
+    hci_cmd_buf[1] = HCI_OGF_LINK_CNTRL;
+    hci_cmd_buf[2] = 0x05;
+    hci_cmd_buf[3] = 0x33; // GIAC LAP
+    hci_cmd_buf[4] = 0x8B;
+    hci_cmd_buf[5] = 0x9E;
+    hci_cmd_buf[6] = 0x06; // ~7.68s
+    hci_cmd_buf[7] = DS34BT_MAX_SCAN_RESULTS;
+
+    return HCI_Command(8, hci_cmd_buf);
+}
+
+static int hci_inquiry_cancel(void)
+{
+    hci_cmd_buf[0] = HCI_OCF_INQUIRY_CANCEL;
+    hci_cmd_buf[1] = HCI_OGF_LINK_CNTRL;
+    hci_cmd_buf[2] = 0x00;
+
+    return HCI_Command(3, hci_cmd_buf);
+}
+
+static int hci_create_connection(const u8 *bdaddr)
+{
+    hci_cmd_buf[0] = HCI_OCF_CREATE_CONNECTION;
+    hci_cmd_buf[1] = HCI_OGF_LINK_CNTRL;
+    hci_cmd_buf[2] = 0x0D;
+    mips_memcpy(&hci_cmd_buf[3], bdaddr, 6);
+    hci_cmd_buf[9] = 0x18;  // Packet Type 0xCC18
+    hci_cmd_buf[10] = 0xCC;
+    hci_cmd_buf[11] = 0x01; // Page Scan Rep Mode R1
+    hci_cmd_buf[12] = 0x00; // Reserved
+    hci_cmd_buf[13] = 0x00; // Clock Offset
+    hci_cmd_buf[14] = 0x00;
+    hci_cmd_buf[15] = 0x01; // Allow Role Switch
+
+    return HCI_Command(16, hci_cmd_buf);
+}
+
+static int hci_authentication_requested(u16 handle)
+{
+    hci_cmd_buf[0] = HCI_OCF_AUTH_REQUESTED;
+    hci_cmd_buf[1] = HCI_OGF_LINK_CNTRL;
+    hci_cmd_buf[2] = 0x02;
+    hci_cmd_buf[3] = (u8)(handle & 0xFF);
+    hci_cmd_buf[4] = (u8)((handle >> 8) & 0x0F);
+
+    return HCI_Command(5, hci_cmd_buf);
+}
+
+static int hci_set_connection_encryption(u16 handle, u8 enable)
+{
+    hci_cmd_buf[0] = HCI_OCF_SET_CONN_ENCRYPTION;
+    hci_cmd_buf[1] = HCI_OGF_LINK_CNTRL;
+    hci_cmd_buf[2] = 0x03;
+    hci_cmd_buf[3] = (u8)(handle & 0xFF);
+    hci_cmd_buf[4] = (u8)((handle >> 8) & 0x0F);
+    hci_cmd_buf[5] = enable ? 0x01 : 0x00;
+
+    return HCI_Command(6, hci_cmd_buf);
+}
+
+static int hci_io_capability_request_reply(u8 *bdaddr)
+{
+    hci_cmd_buf[0] = HCI_OCF_IO_CAPABILITY_REQUEST_REPLY;
+    hci_cmd_buf[1] = HCI_OGF_LINK_CNTRL;
+    hci_cmd_buf[2] = 0x09;
+    mips_memcpy(&hci_cmd_buf[3], bdaddr, 6);
+    hci_cmd_buf[9] = 0x03;  // NoInputNoOutput
+    hci_cmd_buf[10] = 0x00; // OOB not present
+    hci_cmd_buf[11] = 0x04; // General Bonding, No MITM
+
+    return HCI_Command(12, hci_cmd_buf);
+}
+
+static int hci_user_confirmation_request_reply(u8 *bdaddr)
+{
+    hci_cmd_buf[0] = HCI_OCF_USER_CONFIRMATION_REQUEST_REPLY;
+    hci_cmd_buf[1] = HCI_OGF_LINK_CNTRL;
+    hci_cmd_buf[2] = 0x06;
+    mips_memcpy(&hci_cmd_buf[3], bdaddr, 6);
+
+    return HCI_Command(9, hci_cmd_buf);
+}
+
+static int hci_link_key_request_neg_reply(u8 *bdaddr)
+{
+    hci_cmd_buf[0] = HCI_OCF_LINK_KEY_REQUEST_NEG_REPLY;
+    hci_cmd_buf[1] = HCI_OGF_LINK_CNTRL;
+    hci_cmd_buf[2] = 0x06;
+    mips_memcpy(&hci_cmd_buf[3], bdaddr, 6);
+
+    return HCI_Command(9, hci_cmd_buf);
+}
+
 static int hci_link_key_request_reply(u8 *bdaddr)
 {
-    hci_cmd_buf[0] = HCI_OCF_LINK_KEY_REQUEST_REPLY; // HCI OCF = 0E
-    hci_cmd_buf[1] = HCI_OGF_LINK_CNTRL;             // HCI OGF = 1
-    hci_cmd_buf[2] = 0x06 + sizeof(link_key);        // parameter length 6
-    hci_cmd_buf[3] = *bdaddr;                        // 6 octet bluetooth address
-    hci_cmd_buf[4] = *(bdaddr + 1);
-    hci_cmd_buf[5] = *(bdaddr + 2);
-    hci_cmd_buf[6] = *(bdaddr + 3);
-    hci_cmd_buf[7] = *(bdaddr + 4);
-    hci_cmd_buf[8] = *(bdaddr + 5);
+    const u8 *key_to_use = link_key;
 
-    mips_memcpy(&hci_cmd_buf[9], link_key, sizeof(link_key));
+    if (bt_paired_valid && memcmp(bt_paired_addr, bdaddr, 6) == 0) {
+        key_to_use = bt_paired_key;
+    } else if (bt_ssp_pairing_active && memcmp(bt_ssp_target_addr, bdaddr, 6) == 0) {
+        return hci_link_key_request_neg_reply(bdaddr);
+    }
 
-    return HCI_Command(9 + sizeof(link_key), hci_cmd_buf);
+    hci_cmd_buf[0] = HCI_OCF_LINK_KEY_REQUEST_REPLY;
+    hci_cmd_buf[1] = HCI_OGF_LINK_CNTRL;
+    hci_cmd_buf[2] = 0x06 + 16;
+    mips_memcpy(&hci_cmd_buf[3], bdaddr, 6);
+    mips_memcpy(&hci_cmd_buf[9], key_to_use, 16);
+
+    return HCI_Command(9 + 16, hci_cmd_buf);
+}
+
+static int bt_name_contains(const char *hay, const char *needle)
+{
+    int i, j;
+    for (i = 0; i < 40 && hay[i] != '\0'; i++) {
+        for (j = 0; needle[j] != '\0'; j++) {
+            if (hay[i + j] == '\0' || hay[i + j] != needle[j])
+                break;
+        }
+        if (needle[j] == '\0')
+            return 1;
+    }
+    return 0;
+}
+
+static u8 bt_classify_remote_name(const char *name)
+{
+    if (name[0] == '\0')
+        return DS3;
+    if (memcmp(name, "DualSense", 9) == 0)
+        return DS5;
+    if (memcmp(name, "Wireless Controller", 19) == 0)
+        return DS4;
+    if (memcmp(name, "Xbox", 4) == 0 || bt_name_contains(name, "Xbox"))
+        return XBONE_BT;
+    if (bt_name_contains(name, "PLAYSTATION") ||
+        bt_name_contains(name, "PS3") ||
+        bt_name_contains(name, "SIXAXIS") ||
+        bt_name_contains(name, "Navigation") ||
+        bt_name_contains(name, "Gasia"))
+        return DS3;
+    if (bt_name_contains(name, "ShanWan") &&
+        !bt_name_contains(name, "Android") &&
+        !bt_name_contains(name, "Gamepad") &&
+        !bt_name_contains(name, "DInput") &&
+        !bt_name_contains(name, "BT"))
+        return DS3;
+    return BT_HID;
+}
+
+static void bt_record_scan_device(const u8 *bdaddr, const u8 *cod)
+{
+    int i;
+    for (i = 0; i < bt_scan_results.count; i++) {
+        if (memcmp(bt_scan_results.entries[i].bdaddr, bdaddr, 6) == 0)
+            return;
+    }
+    if (bt_scan_results.count >= DS34BT_MAX_SCAN_RESULTS)
+        return;
+
+    i = bt_scan_results.count++;
+    mips_memcpy(bt_scan_results.entries[i].bdaddr, bdaddr, 6);
+    mips_memcpy(bt_scan_results.entries[i].cod, cod, 3);
+    mips_memset(bt_scan_results.entries[i].name, 0, sizeof(bt_scan_results.entries[i].name));
 }
 
 static void HCI_event_task(int result)
@@ -572,11 +766,15 @@ static void HCI_event_task(int result)
                 } else if ((hci_buf[3] == HCI_OCF_READ_FEATURES) && (hci_buf[4] == HCI_OGF_INFO_PARAM)) {
                     if (hci_buf[5] == 0) {
                         mips_memcpy(bt_features, &hci_buf[6], sizeof(bt_features));
-                        hci_write_scan_enable(SCAN_ENABLE_NOINQ_ENPAG);
+                        hci_set_event_mask();
                     } else {
                         DelayThread(500);
                         hci_reset();
                     }
+                } else if ((hci_buf[3] == HCI_OCF_SET_EVENT_MASK) && (hci_buf[4] == HCI_OGF_CTRL_BBAND)) {
+                    hci_write_simple_pairing_mode(0x01);
+                } else if ((hci_buf[3] == HCI_OCF_WRITE_SIMPLE_PAIRING_MODE) && (hci_buf[4] == HCI_OGF_CTRL_BBAND)) {
+                    hci_write_scan_enable(SCAN_ENABLE_NOINQ_ENPAG);
                 } else if ((hci_buf[3] == HCI_OCF_WRITE_SCAN_ENABLE) && (hci_buf[4] == HCI_OGF_CTRL_BBAND)) {
                     if (hci_buf[5] == 0) {
                         bt_dev.status |= DS34BT_STATE_USB_CONFIGURED;
@@ -597,21 +795,37 @@ static void HCI_event_task(int result)
                 }
                 break;
 
+            case HCI_EVENT_INQUIRY_COMPLETE:
+                bt_scan_results.scanning = 0;
+                if (bt_scan_results.count > 0 && bt_scan_results.entries[0].name[0] == '\0')
+                    hci_remote_name(bt_scan_results.entries[0].bdaddr);
+                break;
+
+            case HCI_EVENT_INQUIRY_RESULT: {
+                int num = hci_buf[2];
+                int r;
+                for (r = 0; r < num && (3 + num * 9 + r * 3 + 3) <= MAX_BUFFER_SIZE; r++) {
+                    bt_record_scan_device(hci_buf + 3 + (r * 6), hci_buf + 3 + (num * 9) + (r * 3));
+                }
+                break;
+            }
+
+            case HCI_EVENT_INQUIRY_RESULT_WITH_RSSI: {
+                int num = hci_buf[2];
+                int r;
+                for (r = 0; r < num && (3 + num * 8 + r * 3 + 3) <= MAX_BUFFER_SIZE; r++) {
+                    bt_record_scan_device(hci_buf + 3 + (r * 6), hci_buf + 3 + (num * 8) + (r * 3));
+                }
+                break;
+            }
+
             case HCI_EVENT_CONNECT_COMPLETE:
                 DPRINTF("HCI event Connect Complete: \n");
                 if (!hci_buf[2]) // check if connected OK
                 {
                     DPRINTF("\t Connection_Handle 0x%02X \n", hci_buf[3] | ((hci_buf[4] & 0x0F) << 8));
-                    DPRINTF("\t Requested by BD_ADDR: \n\t");
-                    for (i = 0; i < 6; i++) {
-                        DPRINTF("0x%02X", hci_buf[5 + i]);
-                        if (i < 5)
-                            DPRINTF(":");
-                    }
-                    DPRINTF("\n");
                     for (i = 0; i < MAX_PADS; i++) {
                         if (memcmp(ds34pad[i].bdaddr, hci_buf + 5, 6) == 0) {
-                            // store the handle for the ACL connection
                             ds34pad[i].hci_handle = hci_buf[3] | ((hci_buf[4] & 0x0F) << 8);
                             break;
                         }
@@ -620,8 +834,13 @@ static void HCI_event_task(int result)
                         break;
                     }
                     pad_status_set(DS34BT_STATE_CONNECTED, i);
-                    hci_remote_name(ds34pad[i].bdaddr);
+                    if (bt_ssp_pairing_active && memcmp(bt_ssp_target_addr, ds34pad[i].bdaddr, 6) == 0) {
+                        hci_authentication_requested(ds34pad[i].hci_handle);
+                    } else {
+                        hci_remote_name(ds34pad[i].bdaddr);
+                    }
                 } else {
+                    bt_ssp_pairing_active = 0;
                     DPRINTF("\t Error 0x%02X \n", hci_buf[2]);
                 }
                 break;
@@ -650,21 +869,43 @@ static void HCI_event_task(int result)
                 ds34pad_clear(i);
                 break;
 
-            case HCI_EVENT_AUTHENTICATION_COMPLETE:
-                DPRINTF("HCI Authentication Complete Event: \n");
-                DPRINTF("\t Status = 0x%02X \n", hci_buf[2]);
-                DPRINTF("\t Connection_Handle = 0x%04X \n", (hci_buf[3] | ((hci_buf[4] & 0x0F) << 8)));
-                if (!hci_buf[2]) {
-                    DPRINTF("\t Success \n");
-                } else {
-                    DPRINTF("\t Failed \n");
+            case HCI_EVENT_AUTHENTICATION_COMPLETE: {
+                u16 handle = hci_buf[3] | ((hci_buf[4] & 0x0F) << 8);
+                DPRINTF("HCI Authentication Complete Event: status=0x%02X handle=0x%04X\n", hci_buf[2], handle);
+                for (i = 0; i < MAX_PADS; i++) {
+                    if (ds34pad[i].hci_handle == handle)
+                        break;
+                }
+                if (i < MAX_PADS) {
+                    if (!hci_buf[2]) {
+                        hci_set_connection_encryption(handle, 1);
+                    } else {
+                        bt_ssp_pairing_active = 0;
+                        hci_remote_name(ds34pad[i].bdaddr);
+                    }
                 }
                 break;
+            }
 
             case HCI_EVENT_REMOTE_NAME_COMPLETE:
                 DPRINTF("HCI Remote Name Requested Complete Event: \n");
                 DPRINTF("\t Status = 0x%02X \n", hci_buf[2]);
                 if (!hci_buf[2]) {
+                    /* Update scan list name if this address is in bt_scan_results */
+                    for (i = 0; i < bt_scan_results.count; i++) {
+                        if (memcmp(bt_scan_results.entries[i].bdaddr, hci_buf + 3, 6) == 0) {
+                            int nlen = 0;
+                            while (nlen < 22 && hci_buf[9 + nlen] != '\0') {
+                                bt_scan_results.entries[i].name[nlen] = (char)hci_buf[9 + nlen];
+                                nlen++;
+                            }
+                            bt_scan_results.entries[i].name[nlen] = '\0';
+                            if (i + 1 < bt_scan_results.count && bt_scan_results.entries[i + 1].name[0] == '\0')
+                                hci_remote_name(bt_scan_results.entries[i + 1].bdaddr);
+                            break;
+                        }
+                    }
+
                     for (i = 0; i < MAX_PADS; i++) {
                         if (memcmp(ds34pad[i].bdaddr, hci_buf + 3, 6) == 0) {
                             break;
@@ -673,28 +914,36 @@ static void HCI_event_task(int result)
                     if (i >= MAX_PADS) {
                         break;
                     }
-                    if (memcmp(hci_buf + 9, "Wireless Controller", 19) == 0) {
-                        ds34pad[i].type = DS4;
+                    ds34pad[i].type = bt_classify_remote_name((const char *)(hci_buf + 9));
+                    if (ds34pad[i].type != DS3)
                         ds34pad[i].isfake = 0;
-                        DPRINTF("\t Type: Dualshock 4 \n");
-                    } else {
-                        ds34pad[i].type = DS3;
-                        DPRINTF("\t Type: Dualshock 3 \n");
-                    }
                     hci_change_connection_type(ds34pad[i].hci_handle);
-                    if (ds34pad[i].type == DS4) {
+                    if (ds34pad[i].type == BT_HID && ds34pad[i].control_scid == 0 && !ds34pad[i].sdp_done && sdp_active_pad < 0) {
+                        sdp_active_pad = i;
+                        sdp_attr_len = 0;
+                        identifier++;
+                        l2cap_connection_request(ds34pad[i].hci_handle, identifier, L2CAP_SDP_DCID, L2CAP_PSM_SDP);
+                    } else if (ds34pad[i].type != DS3 && ds34pad[i].control_scid == 0) {
                         identifier++;
                         l2cap_connection_request(ds34pad[i].hci_handle, identifier, 0x0070, L2CAP_PSM_CTRL);
                     }
                 }
                 break;
 
-            case HCI_EVENT_ENCRYPTION_CHANGE:
-                DPRINTF("HCI Encryption Change Event: \n");
-                DPRINTF("\t Status = 0x%02X \n", hci_buf[2]);
-                DPRINTF("\t Connection_Handle = 0x%04X \n", (hci_buf[3] | ((hci_buf[4] & 0x0F) << 8)));
-                DPRINTF("\t Encryption_Enabled = 0x%02X \n", hci_buf[5]);
+            case HCI_EVENT_ENCRYPTION_CHANGE: {
+                u16 handle = hci_buf[3] | ((hci_buf[4] & 0x0F) << 8);
+                DPRINTF("HCI Encryption Change Event: status=0x%02X enc=0x%02X\n", hci_buf[2], hci_buf[5]);
+                if (bt_ssp_pairing_active) {
+                    bt_ssp_pairing_active = 0;
+                    for (i = 0; i < MAX_PADS; i++) {
+                        if (ds34pad[i].hci_handle == handle) {
+                            hci_remote_name(ds34pad[i].bdaddr);
+                            break;
+                        }
+                    }
+                }
                 break;
+            }
 
             case HCI_EVENT_CONNECT_REQUEST:
                 DPRINTF("HCI Connection Requested by BD_ADDR: \n\t");
@@ -766,14 +1015,25 @@ static void HCI_event_task(int result)
                 break;
 
             case HCI_EVENT_LINK_KEY_REQUEST:
-                DPRINTF("HCI Link Key Request Event by BD_ADDR: \n\t");
-                for (i = 0; i < 6; i++) {
-                    DPRINTF("0x%02X", hci_buf[2 + i]);
-                    if (i < 5)
-                        DPRINTF(":");
-                }
-                DPRINTF("\n");
+                DPRINTF("HCI Link Key Request Event by BD_ADDR\n");
                 hci_link_key_request_reply(hci_buf + 2);
+                break;
+
+            case HCI_EVENT_LINK_KEY_NOTIFICATION:
+                mips_memcpy(bt_paired_addr, hci_buf + 2, 6);
+                mips_memcpy(bt_paired_key, hci_buf + 8, 16);
+                bt_paired_valid = 1;
+                break;
+
+            case HCI_EVENT_IO_CAPABILITY_REQUEST:
+                hci_io_capability_request_reply(hci_buf + 2);
+                break;
+
+            case HCI_EVENT_USER_CONFIRMATION_REQUEST:
+                hci_user_confirmation_request_reply(hci_buf + 2);
+                break;
+
+            case HCI_EVENT_SIMPLE_PAIRING_COMPLETE:
                 break;
 
             case HCI_EVENT_CHANGED_CONNECTION_TYPE:
@@ -799,6 +1059,14 @@ static void ds34pad_clear(int pad)
     ds34pad[pad].hci_handle = 0x0FFF;
     ds34pad[pad].control_scid = 0;
     ds34pad[pad].interrupt_scid = 0;
+    ds34pad[pad].sdp_scid = 0;
+    ds34pad[pad].sdp_done = 0;
+    ds34pad[pad].hid_layout_valid = 0;
+    mips_memset(&ds34pad[pad].hid_layout, 0, sizeof(ds34pad[pad].hid_layout));
+    if (sdp_active_pad == pad) {
+        sdp_active_pad = -1;
+        sdp_attr_len = 0;
+    }
     mips_memset(ds34pad[pad].bdaddr, 0, 6);
     ds34pad[pad].status = bt_dev.status;
     ds34pad[pad].isfake = 0;
@@ -969,13 +1237,88 @@ static int l2cap_disconnection_response(u16 handle, u8 rxid, u16 scid, u16 dcid)
 
 #define CMD_DELAY 2
 
+static int bt_sdp_send_hid_req(int pad, const u8 *cont, u8 cont_len)
+{
+    u8 req[36];
+    u16 txid = sdp_txid++;
+    u16 param_len;
+
+    if (ds34pad[pad].sdp_scid == 0)
+        return 0;
+    if (cont_len > 16)
+        cont_len = 16;
+
+    param_len = (u16)(13 + cont_len);
+    req[0] = 0x06; /* SDP_ServiceSearchAttributeRequest */
+    req[1] = (u8)(txid >> 8);
+    req[2] = (u8)(txid & 0xFF);
+    req[3] = (u8)(param_len >> 8);
+    req[4] = (u8)(param_len & 0xFF);
+    /* ServiceSearchPattern: DES { UUID16 0x1124 (HID) } */
+    req[5] = 0x35;
+    req[6] = 0x03;
+    req[7] = 0x19;
+    req[8] = 0x11;
+    req[9] = 0x24;
+    /* MaximumAttributeByteCount: 56 bytes (guarantees single 96-byte ACL chunk) */
+    req[10] = 0x00;
+    req[11] = 0x38;
+    /* AttributeIDList: DES { uint16 0x0206 (HIDDescriptorList) } */
+    req[12] = 0x35;
+    req[13] = 0x03;
+    req[14] = 0x09;
+    req[15] = 0x02;
+    req[16] = 0x06;
+    /* ContinuationState */
+    req[17] = cont_len;
+    if (cont_len > 0 && cont != NULL)
+        mips_memcpy(&req[18], cont, cont_len);
+
+    return HID_command(ds34pad[pad].hci_handle, ds34pad[pad].sdp_scid, req, (u8)(18 + cont_len), pad);
+}
+
+static void bt_sdp_finish_and_open_hid(int pad)
+{
+    const u8 *desc = NULL;
+    int desc_len = 0;
+
+    if (sdp_active_pad == pad && sdp_attr_len > 0) {
+        if (bt_sdp_extract_hid_descriptor(sdp_attr_buf, sdp_attr_len, &desc, &desc_len)) {
+            if (hid_gamepad_parse_descriptor(desc, desc_len, 0, 0, &ds34pad[pad].hid_layout))
+                ds34pad[pad].hid_layout_valid = 1;
+        }
+    }
+
+    ds34pad[pad].sdp_done = 1;
+    if (sdp_active_pad == pad) {
+        sdp_active_pad = -1;
+        sdp_attr_len = 0;
+    }
+
+    if (ds34pad[pad].sdp_scid != 0) {
+        u16 scid = ds34pad[pad].sdp_scid;
+        ds34pad[pad].sdp_scid = 0;
+        identifier++;
+        l2cap_disconnection_request(ds34pad[pad].hci_handle, identifier, scid, L2CAP_SDP_DCID);
+        DelayThread(CMD_DELAY);
+    }
+
+    if (ds34pad[pad].control_scid == 0) {
+        identifier++;
+        l2cap_connection_request(ds34pad[pad].hci_handle, identifier, 0x0070, L2CAP_PSM_CTRL);
+    }
+}
+
 static int L2CAP_event_task(int result, int bytes)
 {
     int pad = -1;
     u16 control_dcid = 0x0040;   // Channel endpoint on command source
     u16 interrupt_dcid = 0x0041; // Channel endpoint on interrupt source
 
-    if (!result) {
+    if (!result && bytes >= 8) {
+        if (((l2cap_buf[1] >> 4) & 0x03) == 0x01)
+            return MAX_PADS; /* ignore continuing ACL fragments */
+
         for (pad = 0; pad < MAX_PADS; pad++) {
             if (l2cap_handle_ok(ds34pad[pad].hci_handle))
                 break;
@@ -987,7 +1330,7 @@ static int L2CAP_event_task(int result, int bytes)
         }
 
         if (l2cap_handle_ok(ds34pad[pad].hci_handle)) {
-            if (ds34pad[pad].type == DS4) {
+            if (ds34pad[pad].type != DS3) {
                 control_dcid = 0x0070;
                 interrupt_dcid = 0x0071;
             }
@@ -1008,6 +1351,11 @@ static int L2CAP_event_task(int result, int bytes)
                         DPRINTF("\t SCID = 0x%04X \n", (l2cap_buf[14] | (l2cap_buf[15] << 8)));
 
                         if ((l2cap_buf[12] | (l2cap_buf[13] << 8)) == L2CAP_PSM_CTRL) {
+                            ds34pad[pad].sdp_done = 1;
+                            if (sdp_active_pad == pad) {
+                                sdp_active_pad = -1;
+                                sdp_attr_len = 0;
+                            }
                             ds34pad[pad].control_scid = l2cap_buf[14] | (l2cap_buf[15] << 8);
                             l2cap_connection_response(ds34pad[pad].hci_handle, l2cap_buf[9], control_dcid, ds34pad[pad].control_scid, PENDING);
                             DelayThread(CMD_DELAY);
@@ -1032,7 +1380,17 @@ static int L2CAP_event_task(int result, int bytes)
                         DPRINTF("\t SCID = 0x%04X \n", (l2cap_buf[14] | (l2cap_buf[15] << 8)));
                         DPRINTF("\t RESULT = 0x%04X \n", (l2cap_buf[16] | (l2cap_buf[17] << 8)));
 
-                        if (((l2cap_buf[16] | (l2cap_buf[17] << 8)) == 0x0000) && ((l2cap_buf[18] | (l2cap_buf[19] << 8)) == 0x0000)) {
+                        if ((l2cap_buf[14] | (l2cap_buf[15] << 8)) == L2CAP_SDP_DCID) {
+                            u16 res = (u16)(l2cap_buf[16] | (l2cap_buf[17] << 8));
+                            u16 st = (u16)(l2cap_buf[18] | (l2cap_buf[19] << 8));
+                            if (res == 0x0000 && st == 0x0000) {
+                                ds34pad[pad].sdp_scid = l2cap_buf[12] | (l2cap_buf[13] << 8);
+                                identifier++;
+                                l2cap_config_request(ds34pad[pad].hci_handle, identifier, ds34pad[pad].sdp_scid);
+                            } else if (res != 0x0001) {
+                                bt_sdp_finish_and_open_hid(pad);
+                            }
+                        } else if (((l2cap_buf[16] | (l2cap_buf[17] << 8)) == 0x0000) && ((l2cap_buf[18] | (l2cap_buf[19] << 8)) == 0x0000)) {
                             if ((l2cap_buf[14] | (l2cap_buf[15] << 8)) == control_dcid) {
                                 ds34pad[pad].control_scid = l2cap_buf[12] | (l2cap_buf[13] << 8);
                                 identifier++;
@@ -1051,7 +1409,9 @@ static int L2CAP_event_task(int result, int bytes)
                         DPRINTF("\t SCID = 0x%04X \n", (l2cap_buf[12] | (l2cap_buf[13] << 8)));
                         DPRINTF("\t FLAG = 0x%04X \n", (l2cap_buf[14] | (l2cap_buf[15] << 8)));
 
-                        if ((l2cap_buf[12] | (l2cap_buf[13] << 8)) == control_dcid) {
+                        if ((l2cap_buf[12] | (l2cap_buf[13] << 8)) == L2CAP_SDP_DCID && ds34pad[pad].sdp_scid != 0) {
+                            l2cap_config_response(ds34pad[pad].hci_handle, l2cap_buf[9], ds34pad[pad].sdp_scid);
+                        } else if ((l2cap_buf[12] | (l2cap_buf[13] << 8)) == control_dcid) {
                             l2cap_config_response(ds34pad[pad].hci_handle, l2cap_buf[9], ds34pad[pad].control_scid);
                         } else if ((l2cap_buf[12] | (l2cap_buf[13] << 8)) == interrupt_dcid) {
                             l2cap_config_response(ds34pad[pad].hci_handle, l2cap_buf[9], ds34pad[pad].interrupt_scid);
@@ -1065,9 +1425,13 @@ static int L2CAP_event_task(int result, int bytes)
                         DPRINTF("\t FLAG = 0x%04X \n", (l2cap_buf[14] | (l2cap_buf[15] << 8)));
                         DPRINTF("\t RESULT = 0x%04X \n", (l2cap_buf[16] | (l2cap_buf[17] << 8)));
 
-                        if ((l2cap_buf[12] | (l2cap_buf[13] << 8)) == control_dcid) {
-                            identifier++;
-                            l2cap_connection_request(ds34pad[pad].hci_handle, identifier, interrupt_dcid, L2CAP_PSM_INTR);
+                        if ((l2cap_buf[12] | (l2cap_buf[13] << 8)) == L2CAP_SDP_DCID && ds34pad[pad].sdp_scid != 0) {
+                            bt_sdp_send_hid_req(pad, NULL, 0);
+                        } else if ((l2cap_buf[12] | (l2cap_buf[13] << 8)) == control_dcid) {
+                            if (ds34pad[pad].type != DS3 && ds34pad[pad].interrupt_scid == 0) {
+                                identifier++;
+                                l2cap_connection_request(ds34pad[pad].hci_handle, identifier, interrupt_dcid, L2CAP_PSM_INTR);
+                            }
                         } else if ((l2cap_buf[12] | (l2cap_buf[13] << 8)) == interrupt_dcid) {
                             hid_initDS34(pad);
                             if (ds34pad[pad].type == DS3) {
@@ -1079,8 +1443,10 @@ static int L2CAP_event_task(int result, int bytes)
                                 ds34pad[pad].oldled[2] = rgbled_patterns[pad][1][2];
                                 ds34pad[pad].oldled[3] = 0;
                             }
-                            DelayThread(CMD_DELAY);
-                            hid_LEDRumble(ds34pad[pad].oldled, 0, 0, pad);
+                            if (ds34pad[pad].type == DS3 || ds34pad[pad].type == DS4) {
+                                DelayThread(CMD_DELAY);
+                                hid_LEDRumble(ds34pad[pad].oldled, 0, 0, pad);
+                            }
                             pad_status_set(DS34BT_STATE_RUNNING, pad);
                         }
                         break;
@@ -1088,7 +1454,14 @@ static int L2CAP_event_task(int result, int bytes)
                     case L2CAP_CMD_DISCONNECT_REQUEST:
                         DPRINTF("Disconnect Request SCID = 0x%04X \n", (l2cap_buf[12] | (l2cap_buf[13] << 8)));
 
-                        if ((l2cap_buf[12] | (l2cap_buf[13] << 8)) == control_dcid) {
+                        if ((l2cap_buf[12] | (l2cap_buf[13] << 8)) == L2CAP_SDP_DCID) {
+                            u16 scid = ds34pad[pad].sdp_scid;
+                            ds34pad[pad].sdp_scid = 0;
+                            if (scid != 0)
+                                l2cap_disconnection_response(ds34pad[pad].hci_handle, l2cap_buf[9], L2CAP_SDP_DCID, scid);
+                            if (!ds34pad[pad].sdp_done)
+                                bt_sdp_finish_and_open_hid(pad);
+                        } else if ((l2cap_buf[12] | (l2cap_buf[13] << 8)) == control_dcid) {
                             pad_status_set(DS34BT_STATE_DISCONNECTING, pad);
                             l2cap_disconnection_response(ds34pad[pad].hci_handle, l2cap_buf[9], control_dcid, ds34pad[pad].control_scid);
                         } else if ((l2cap_buf[12] | (l2cap_buf[13] << 8)) == interrupt_dcid) {
@@ -1113,6 +1486,33 @@ static int L2CAP_event_task(int result, int bytes)
                     default:
                         break;
                 }
+            } else if (l2cap_sdp_channel) {
+                if (sdp_active_pad == pad && bytes >= 16 && l2cap_buf[8] == 0x07) {
+                    u16 attr_bytes = (u16)(((u16)l2cap_buf[13] << 8) | l2cap_buf[14]);
+                    if ((int)(15 + attr_bytes) < bytes) {
+                        u16 copy_len = attr_bytes;
+                        u8 cont_len;
+                        if (sdp_attr_len + copy_len > BT_SDP_MAX_LEN)
+                            copy_len = (u16)(BT_SDP_MAX_LEN - sdp_attr_len);
+                        if (copy_len > 0) {
+                            mips_memcpy(&sdp_attr_buf[sdp_attr_len], &l2cap_buf[15], copy_len);
+                            sdp_attr_len = (u16)(sdp_attr_len + copy_len);
+                        }
+                        cont_len = l2cap_buf[15 + attr_bytes];
+                        if (cont_len > 0 && cont_len <= 16 &&
+                            (int)(16 + attr_bytes + cont_len) <= bytes &&
+                            sdp_attr_len < BT_SDP_MAX_LEN) {
+                            bt_sdp_send_hid_req(pad, &l2cap_buf[16 + attr_bytes], cont_len);
+                        } else {
+                            bt_sdp_finish_and_open_hid(pad);
+                        }
+                    } else {
+                        bt_sdp_finish_and_open_hid(pad);
+                    }
+                } else {
+                    bt_sdp_finish_and_open_hid(pad);
+                }
+                pad = MAX_PADS;
             } else if (l2cap_interrupt_channel) {
                 hid_readReport(l2cap_buf, bytes, pad);
             } else if (l2cap_command_channel) {
@@ -1138,7 +1538,7 @@ static void l2cap_event_cb(int resultCode, int bytes, void *arg)
         if (pad_status_check(DS34BT_STATE_RUNNING, ret)) {
             if (pad_status_check(DS34BT_STATE_DISCONNECT_REQUEST, ret)) {
                 if (!ds34pad[ret].isfake) {
-                    if (ds34pad[ret].type == DS4) {
+                    if (ds34pad[ret].type != DS3) {
                         interrupt_dcid = 0x0071;
                     }
                     identifier++;
@@ -1148,7 +1548,8 @@ static void l2cap_event_cb(int resultCode, int bytes, void *arg)
                 }
                 pad_status_clear(DS34BT_STATE_DISCONNECT_REQUEST, ret);
             } else if (ds34pad[ret].update_rum) {
-                hid_LEDRumble(ds34pad[ret].oldled, ds34pad[ret].lrum, ds34pad[ret].rrum, ret);
+                if (ds34pad[ret].type == DS3 || ds34pad[ret].type == DS4)
+                    hid_LEDRumble(ds34pad[ret].oldled, ds34pad[ret].lrum, ds34pad[ret].rrum, ret);
                 ds34pad[ret].update_rum = 0;
             }
         } else {
@@ -1157,7 +1558,7 @@ static void l2cap_event_cb(int resultCode, int bytes, void *arg)
         }
     }
 
-    UsbBulkTransfer(bt_dev.inEndp, l2cap_buf, MAX_BUFFER_SIZE + 23, l2cap_event_cb, arg);
+    UsbBulkTransfer(bt_dev.inEndp, l2cap_buf, MAX_BUFFER_SIZE + 32, l2cap_event_cb, arg);
     SignalSema(bt_dev.hid_sema);
 }
 
@@ -1198,6 +1599,14 @@ static int hid_initDS34(int pad)
     } else if (ds34pad[pad].type == DS4) {
         init_buf[0] = HID_THDR_GET_REPORT_FEATURE; // THdr
         init_buf[1] = PS4_02_REPORT_ID;            // Report ID
+    } else if (ds34pad[pad].type == DS5) {
+        init_buf[0] = HID_THDR_GET_REPORT_FEATURE; // THdr
+        init_buf[1] = 0x05;                        // Enable full 0x31 BT reports
+    } else if (ds34pad[pad].type == BT_HID) {
+        init_buf[0] = HID_THDR_SET_PROTOCOL_REPORT; // Ensure Report Protocol (not Boot Protocol)
+        size = 1;
+    } else {
+        return 0;
     }
 
     return HID_command(ds34pad[pad].hci_handle, ds34pad[pad].control_scid, init_buf, size, pad);
@@ -1276,6 +1685,26 @@ static int hid_LEDRumble(u8 *led, u8 lrum, u8 rrum, int pad)
 static void hid_readReport(u8 *data, int bytes, int pad)
 {
     if (data[8] == HID_THDR_DATA_INPUT) {
+        if (ds34pad[pad].type == DS5) {
+            struct ds2report translated;
+            if (bytes > 9 && dualsense_bt_translate(&data[9], bytes - 9, &translated, NULL))
+                mips_memcpy(&ds34pad[pad].ds2, &translated, sizeof(translated));
+            return;
+        } else if (ds34pad[pad].type == XBONE_BT) {
+            struct ds2report translated;
+            if (bytes > 9 && xbox_bt_translate(&data[9], bytes - 9, &translated, NULL))
+                mips_memcpy(&ds34pad[pad].ds2, &translated, sizeof(translated));
+            return;
+        } else if (ds34pad[pad].type == BT_HID) {
+            struct ds2report translated;
+            if (bytes > 9 && ds34pad[pad].hid_layout_valid &&
+                hid_gamepad_translate_ex(&ds34pad[pad].hid_layout, &data[9], bytes - 9, &translated, NULL, NULL))
+                mips_memcpy(&ds34pad[pad].ds2, &translated, sizeof(translated));
+            else if (bytes > 9 && bt_hid_generic_translate(&data[9], bytes - 9, &translated))
+                mips_memcpy(&ds34pad[pad].ds2, &translated, sizeof(translated));
+            return;
+        }
+
         if (data[9] == PS3_01_REPORT_ID) {
             struct ds3report *report;
 
@@ -1611,16 +2040,108 @@ static SifRpcServerData_t rpc_svr __attribute__((aligned(16)));
 
 static int rpc_buf[64] __attribute((aligned(16)));
 
-#define DS34BT_INIT          1
-#define DS34BT_INIT_CHARGING 2
-#define DS34BT_GET_STATUS    3
-#define DS34BT_GET_BDADDR    4
-#define DS34BT_SET_RUMBLE    5
-#define DS34BT_SET_LED       6
-#define DS34BT_GET_DATA      7
-#define DS34BT_RESET         8
-#define DS34BT_GET_VERSION   9
-#define DS34BT_GET_FEATURES  10
+int ds34bt_start_scan(void)
+{
+    if (!(bt_dev.status & DS34BT_STATE_USB_CONFIGURED))
+        return 0;
+
+    WaitSema(bt_dev.hid_sema);
+    if (bt_scan_results.scanning) {
+        hci_inquiry_cancel();
+        DelayThread(10000);
+    }
+    mips_memset(&bt_scan_results, 0, sizeof(bt_scan_results));
+    bt_scan_results.scanning = 1;
+    hci_inquiry();
+    SignalSema(bt_dev.hid_sema);
+    return 1;
+}
+
+void ds34bt_get_scan_results(u8 *dst)
+{
+    WaitSema(bt_dev.hid_sema);
+    mips_memcpy(dst, &bt_scan_results, sizeof(bt_scan_results));
+    SignalSema(bt_dev.hid_sema);
+}
+
+int ds34bt_connect_addr(const u8 *bdaddr)
+{
+    int pad;
+
+    if (!(bt_dev.status & DS34BT_STATE_USB_CONFIGURED))
+        return 0;
+
+    WaitSema(bt_dev.hid_sema);
+
+    if (bt_scan_results.scanning) {
+        hci_inquiry_cancel();
+        bt_scan_results.scanning = 0;
+        DelayThread(10000);
+    }
+
+    for (pad = 0; pad < MAX_PADS; pad++) {
+        if (!pad_status_check(DS34BT_STATE_RUNNING, pad) && ds34pad[pad].enabled)
+            break;
+    }
+    if (pad >= MAX_PADS) {
+        pad = 0;
+        if (pad_status_check(DS34BT_STATE_CONNECTED, pad))
+            hci_disconnect(ds34pad[pad].hci_handle);
+    }
+
+    ds34pad_clear(pad);
+    ds34pad[pad].enabled = 1;
+    mips_memcpy(ds34pad[pad].bdaddr, bdaddr, 6);
+    mips_memcpy(bt_ssp_target_addr, bdaddr, 6);
+    bt_ssp_pairing_active = 1;
+    hci_create_connection(bdaddr);
+
+    SignalSema(bt_dev.hid_sema);
+    return 1;
+}
+
+void ds34bt_get_paired_key_rpc(u8 *dst)
+{
+    WaitSema(bt_dev.hid_sema);
+    dst[0] = bt_paired_valid;
+    if (bt_paired_valid) {
+        mips_memcpy(dst + 1, bt_paired_addr, 6);
+        mips_memcpy(dst + 7, bt_paired_key, 16);
+    } else {
+        mips_memset(dst + 1, 0, 22);
+    }
+    SignalSema(bt_dev.hid_sema);
+}
+
+void ds34bt_set_paired_key_rpc(const u8 *src)
+{
+    WaitSema(bt_dev.hid_sema);
+    bt_paired_valid = src[0] ? 1 : 0;
+    if (bt_paired_valid) {
+        mips_memcpy(bt_paired_addr, src + 1, 6);
+        mips_memcpy(bt_paired_key, src + 7, 16);
+    } else {
+        mips_memset(bt_paired_addr, 0, 6);
+        mips_memset(bt_paired_key, 0, 16);
+    }
+    SignalSema(bt_dev.hid_sema);
+}
+
+#define DS34BT_INIT             1
+#define DS34BT_INIT_CHARGING    2
+#define DS34BT_GET_STATUS       3
+#define DS34BT_GET_BDADDR       4
+#define DS34BT_SET_RUMBLE       5
+#define DS34BT_SET_LED          6
+#define DS34BT_GET_DATA         7
+#define DS34BT_RESET            8
+#define DS34BT_GET_VERSION      9
+#define DS34BT_GET_FEATURES     10
+#define DS34BT_START_SCAN       11
+#define DS34BT_GET_SCAN_RESULTS 12
+#define DS34BT_CONNECT_ADDR     13
+#define DS34BT_GET_PAIRED_KEY   14
+#define DS34BT_SET_PAIRED_KEY   15
 
 #define DS34BT_BIND_RPC_ID 0x18E3878F
 
@@ -1664,6 +2185,21 @@ void *rpc_sf(int cmd, void *data, int size)
             break;
         case DS34BT_GET_FEATURES:
             *((u8 *)data + 8) = ds34bt_get_feat((u8 *)data);
+            break;
+        case DS34BT_START_SCAN:
+            *(u8 *)data = (u8)ds34bt_start_scan();
+            break;
+        case DS34BT_GET_SCAN_RESULTS:
+            ds34bt_get_scan_results((u8 *)data);
+            break;
+        case DS34BT_CONNECT_ADDR:
+            *(u8 *)data = (u8)ds34bt_connect_addr((const u8 *)data);
+            break;
+        case DS34BT_GET_PAIRED_KEY:
+            ds34bt_get_paired_key_rpc((u8 *)data);
+            break;
+        case DS34BT_SET_PAIRED_KEY:
+            ds34bt_set_paired_key_rpc((const u8 *)data);
             break;
         default:
             break;

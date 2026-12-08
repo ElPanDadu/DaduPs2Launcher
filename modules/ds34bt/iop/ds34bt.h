@@ -4,9 +4,29 @@
 #include "irx.h"
 
 #include <ds34common.h>
+#include <hid_gamepad.h>
 
-#define DS3 0
-#define DS4 1
+#define DS3      0
+#define DS4      1
+#define DS5      2
+#define XBONE_BT 3
+#define BT_HID   4
+
+#define DS34BT_MAX_SCAN_RESULTS 6
+
+typedef struct
+{
+    u8 bdaddr[6];
+    u8 cod[3];
+    char name[23];
+} __attribute__((packed)) bt_scan_entry_t;
+
+typedef struct
+{
+    u8 scanning;
+    u8 count;
+    bt_scan_entry_t entries[DS34BT_MAX_SCAN_RESULTS];
+} __attribute__((packed)) bt_scan_results_t;
 
 #define MAX_BUFFER_SIZE 64 // Size of general purpose data buffer
 
@@ -32,12 +52,16 @@ typedef struct
     u16 hci_handle;     // hci connection handle
     u16 control_scid;   // Channel endpoint on command destination
     u16 interrupt_scid; // Channel endpoint on interrupt destination
+    u16 sdp_scid;       // L2CAP SDP channel endpoint
     u8 hci_state;       // current state of bluetooth HCI connection
     u8 bdaddr[6];
     u8 enabled;
     u8 status;
     u8 isfake;
     u8 type;      // 0 - ds3, 1 - ds4
+    u8 sdp_done;
+    u8 hid_layout_valid;
+    hid_gamepad_layout_t hid_layout;
     u8 oldled[4]; // rgb for ds4 and blink
     u8 lrum;
     u8 rrum;
@@ -100,22 +124,34 @@ enum eHCI {
     HCI_OGF_INFO_PARAM = (0x04 << 2),  // OGF: Informational Parameters
 
     /* HCI OpCode Command Field (OCF) */
-    HCI_OCF_DISCONNECT = 0x06,             // OGF = 0x01
-    HCI_OCF_ACCEPT_CONNECTION = 0x09,      // OGF = 0x01
-    HCI_OCF_REJECT_CONNECTION = 0x0A,      // OGF = 0x01
-    HCI_OCF_CHANGE_CONNECTION_TYPE = 0x0F, // OGF = 0x01
-    HCI_OCF_REMOTE_NAME = 0x19,            // OGF = 0x01
-    HCI_OCF_LINK_KEY_REQUEST_REPLY = 0x0B, // OGF = 0x01
+    HCI_OCF_INQUIRY = 0x01,                        // OGF = 0x01
+    HCI_OCF_INQUIRY_CANCEL = 0x02,                 // OGF = 0x01
+    HCI_OCF_CREATE_CONNECTION = 0x05,              // OGF = 0x01
+    HCI_OCF_DISCONNECT = 0x06,                     // OGF = 0x01
+    HCI_OCF_ACCEPT_CONNECTION = 0x09,              // OGF = 0x01
+    HCI_OCF_REJECT_CONNECTION = 0x0A,              // OGF = 0x01
+    HCI_OCF_LINK_KEY_REQUEST_REPLY = 0x0B,         // OGF = 0x01
+    HCI_OCF_LINK_KEY_REQUEST_NEG_REPLY = 0x0C,     // OGF = 0x01
+    HCI_OCF_CHANGE_CONNECTION_TYPE = 0x0F,         // OGF = 0x01
+    HCI_OCF_AUTH_REQUESTED = 0x11,                 // OGF = 0x01
+    HCI_OCF_SET_CONN_ENCRYPTION = 0x13,            // OGF = 0x01
+    HCI_OCF_REMOTE_NAME = 0x19,                    // OGF = 0x01
+    HCI_OCF_IO_CAPABILITY_REQUEST_REPLY = 0x2B,    // OGF = 0x01
+    HCI_OCF_USER_CONFIRMATION_REQUEST_REPLY = 0x2C,// OGF = 0x01
 
-    HCI_OCF_RESET = 0x03,                // OGF = 0x03
-    HCI_OCF_WRITE_ACCEPT_TIMEOUT = 0x16, // OGF = 0x03
-    HCI_OCF_WRITE_SCAN_ENABLE = 0x1A,    // OGF = 0x03
+    HCI_OCF_SET_EVENT_MASK = 0x01,             // OGF = 0x03
+    HCI_OCF_RESET = 0x03,                      // OGF = 0x03
+    HCI_OCF_WRITE_ACCEPT_TIMEOUT = 0x16,       // OGF = 0x03
+    HCI_OCF_WRITE_SCAN_ENABLE = 0x1A,          // OGF = 0x03
+    HCI_OCF_WRITE_SIMPLE_PAIRING_MODE = 0x56,  // OGF = 0x03
 
     HCI_OCF_READ_BDADDR = 0x09,   // OGF = 0x04
     HCI_OCF_READ_VERSION = 0x01,  // OGF = 0x04
     HCI_OCF_READ_FEATURES = 0x03, // OGF = 0x04
 
     /* HCI events managed */
+    HCI_EVENT_INQUIRY_COMPLETE = 0x01,
+    HCI_EVENT_INQUIRY_RESULT = 0x02,
     HCI_EVENT_CONNECT_COMPLETE = 0x03,
     HCI_EVENT_CONNECT_REQUEST = 0x04,
     HCI_EVENT_DISCONN_COMPLETE = 0x05,
@@ -130,9 +166,14 @@ enum eHCI {
     HCI_EVENT_NUM_COMPLETED_PKT = 0x13, // do nothing
     HCI_EVENT_PIN_CODE_REQUEST = 0x16,
     HCI_EVENT_LINK_KEY_REQUEST = 0x17,
+    HCI_EVENT_LINK_KEY_NOTIFICATION = 0x18,
     HCI_EVENT_CHANGED_CONNECTION_TYPE = 0x1D,
     HCI_EVENT_PAGE_SR_CHANGED = 0x20,
+    HCI_EVENT_INQUIRY_RESULT_WITH_RSSI = 0x22,
     HCI_EVENT_MAX_SLOT_CHANGE = 0x1B, // Max Slots Change event
+    HCI_EVENT_IO_CAPABILITY_REQUEST = 0x31,
+    HCI_EVENT_USER_CONFIRMATION_REQUEST = 0x33,
+    HCI_EVENT_SIMPLE_PAIRING_COMPLETE = 0x36,
 
     /* HCI event flags for hci_event_flag */
     HCI_FLAG_COMMAND_COMPLETE = 0x0001,
@@ -217,10 +258,12 @@ enum eL2CAP {
     // }}}
 };
 
+#define L2CAP_SDP_DCID          0x0072
 #define l2cap_handle_ok(handle) (((u16)(l2cap_buf[0] | (l2cap_buf[1] << 8)) & 0x0FFF) == (u16)(handle & 0x0FFF))
 #define l2cap_control_channel   ((l2cap_buf[6] | (l2cap_buf[7] << 8)) == 0x0001) // Channel ID for ACL-U
 #define l2cap_interrupt_channel ((l2cap_buf[6] | (l2cap_buf[7] << 8)) == interrupt_dcid)
 #define l2cap_command_channel   ((l2cap_buf[6] | (l2cap_buf[7] << 8)) == control_dcid)
+#define l2cap_sdp_channel       ((l2cap_buf[6] | (l2cap_buf[7] << 8)) == L2CAP_SDP_DCID)
 
 enum eHID {
     // {{{
@@ -234,6 +277,7 @@ enum eHID {
     HID_THDR_GET_REPORT_FEATURE = 0x43,
     HID_THDR_SET_REPORT_OUTPUT = 0x52,
     HID_THDR_SET_REPORT_FEATURE = 0x53,
+    HID_THDR_SET_PROTOCOL_REPORT = 0x71,
     HID_THDR_DATA_INPUT = 0xa1,
 
     /* Defines of various parameters for PS3 Game controller reports */

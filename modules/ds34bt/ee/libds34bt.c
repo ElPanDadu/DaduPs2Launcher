@@ -11,14 +11,19 @@
 #define DS34BT_SET_LED       6
 #define DS34BT_GET_DATA      7
 #define DS34BT_RESET         8
-#define DS34BT_GET_VERSION   9
-#define DS34BT_GET_FEATURES  10
+#define DS34BT_GET_VERSION      9
+#define DS34BT_GET_FEATURES     10
+#define DS34BT_START_SCAN       11
+#define DS34BT_GET_SCAN_RESULTS 12
+#define DS34BT_CONNECT_ADDR     13
+#define DS34BT_GET_PAIRED_KEY   14
+#define DS34BT_SET_PAIRED_KEY   15
 
 #define DS34BT_BIND_RPC_ID 0x18E3878F
 
 static SifRpcClientData_t ds34bt;
 
-static u8 rpcbuf[64] __attribute__((aligned(64)));
+static u8 rpcbuf[256] __attribute__((aligned(64)));
 
 static u8 ds34bt_inited = 0;
 
@@ -170,4 +175,74 @@ int ds34bt_get_features(u8 *info)
     }
 
     return ret;
+}
+
+int ds34bt_start_scan(void)
+{
+    if (!ds34bt_inited)
+        return 0;
+
+    if (SifCallRpc(&ds34bt, DS34BT_START_SCAN, 0, NULL, 0, rpcbuf, 1, NULL, NULL) == 0)
+        return rpcbuf[0];
+
+    return 0;
+}
+
+int ds34bt_get_scan_results(bt_scan_results_t *out)
+{
+    if (!ds34bt_inited || out == NULL)
+        return 0;
+
+    if (SifCallRpc(&ds34bt, DS34BT_GET_SCAN_RESULTS, 0, NULL, 0, rpcbuf, sizeof(bt_scan_results_t), NULL, NULL) == 0) {
+        memcpy(out, rpcbuf, sizeof(bt_scan_results_t));
+        return 1;
+    }
+
+    return 0;
+}
+
+int ds34bt_connect_addr(const u8 *bdaddr)
+{
+    if (!ds34bt_inited || bdaddr == NULL)
+        return 0;
+
+    memcpy(rpcbuf, bdaddr, 6);
+    if (SifCallRpc(&ds34bt, DS34BT_CONNECT_ADDR, 0, rpcbuf, 6, rpcbuf, 1, NULL, NULL) == 0)
+        return rpcbuf[0];
+
+    return 0;
+}
+
+int ds34bt_get_paired_key(u8 *bdaddr, u8 *key)
+{
+    if (!ds34bt_inited)
+        return 0;
+
+    if (SifCallRpc(&ds34bt, DS34BT_GET_PAIRED_KEY, 0, NULL, 0, rpcbuf, 23, NULL, NULL) == 0) {
+        if (rpcbuf[0]) {
+            if (bdaddr != NULL)
+                memcpy(bdaddr, rpcbuf + 1, 6);
+            if (key != NULL)
+                memcpy(key, rpcbuf + 7, 16);
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+int ds34bt_set_paired_key(int valid, const u8 *bdaddr, const u8 *key)
+{
+    if (!ds34bt_inited)
+        return 0;
+
+    rpcbuf[0] = valid ? 1 : 0;
+    if (valid && bdaddr != NULL && key != NULL) {
+        memcpy(rpcbuf + 1, bdaddr, 6);
+        memcpy(rpcbuf + 7, key, 16);
+    } else {
+        memset(rpcbuf + 1, 0, 22);
+    }
+
+    return (SifCallRpc(&ds34bt, DS34BT_SET_PAIRED_KEY, 0, rpcbuf, 23, NULL, 0, NULL, NULL) == 0);
 }

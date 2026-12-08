@@ -8,11 +8,17 @@
 #include "include/menusys.h"
 #include "include/iosupport.h"
 #include "include/renderman.h"
+#include "include/p5ui.h"
 #include "include/fntsys.h"
 #include "include/lang.h"
 #include "include/themes.h"
 #include "include/textures.h"
 #include "include/pad.h"
+#include "include/padremap.h"
+#include "include/xinput_reset.h"
+#include "include/ps5apps_scan.h"
+#include "include/fmcb_cnf.h"
+#include <libmc.h>
 #include "include/gui.h"
 #include "include/guigame.h"
 #include "include/dia.h"
@@ -20,6 +26,8 @@
 #include "include/ioman.h"
 #include "include/sound.h"
 #include "include/ethsupport.h"
+#include "include/udpfssupport.h"
+#include "include/udpfs_config.h"
 #include "include/config.h"
 #include "include/util.h"
 #include "include/bdmsupport.h"
@@ -29,6 +37,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef PADEMU
+#include <libds34bt.h>
+#include <libds34usb.h>
+#endif
 
 enum MENU_IDs {
     MENU_SETTINGS = 0,
@@ -63,9 +75,13 @@ enum GAME_MENU_IDs {
     GAME_DELETE_GAME,
     GAME_PS5_MODE_BASE = 100,
     GAME_PS5_GSM_RESOLUTION = 120,
+    GAME_PS5_PADEMU_DRIVER = 121,
+    GAME_PS5_PADEMU_PORT = 122,
+    GAME_PS5_PADEMU_REMAP = 123,
+    GAME_PS5_GSM_FIELDFIX = 124,
 };
 
-#define PS5_SMB_SETTINGS_COUNT 11
+#define PS5_UDPFS_SETTINGS_COUNT 3
 #define PS5_CAROUSEL_REPEAT_DELAY 120
 #define PS5_CAROUSEL_REPEAT_DELAY_FAST 100
 #define PS5_APPS_SCAN_MAX_DEPTH 8
@@ -97,12 +113,154 @@ static submenu_list_t *gameMenu;
 static submenu_list_t *gameMenuCurrent;
 
 static int ps5GameCompatMode;
-static int ps5GameGSMResolution;
+static int ps5GameGSMSelection;  // PS5_GSM_SEL_GLOBAL (-2), PS5_GSM_SEL_OFF (-1), or predef_vmode 0..28
+static int ps5GameGSMFieldFix;   // 0=Global, 1=Off, 2=On
+static int ps5GamePadEmuDriver;  // 0=Global, 1=On, 2=Off
+static int ps5GamePadEmuPort;    // 0=Global, 1=Auto, 2=Force P1, 3=P2, 4=P1 & P2
+static int ps5GamePadRemap;      // 0=Global, 1=Default, 2=Swap X/O, 3=Swap L1-L2/R1-R2, 4=Swap X/Sq, 5=Custom
 extern int gPS5CarouselNavInterrupt;
 
-static const char *ps5GameResolutionNames[] = {"Standard", "720p", "1080i"};
-static const int ps5GameResolutionGSMModes[] = {0, 10, 11};
-#define PS5_GAME_RESOLUTION_COUNT 3
+#define PS5_MENU_VMODE_COUNT 14
+
+static const int ps5MenuVModeOrder[PS5_MENU_VMODE_COUNT] = {
+    0,  // Auto (Native)
+    3,  // EDTV 480p @60Hz
+    10, // HDTV 720p @60Hz
+    11, // HDTV 1080i @60Hz
+    4,  // EDTV 576p @50Hz
+    2,  // NTSC 480i @60Hz
+    1,  // PAL 576i @50Hz
+    8,  // EDTV 480p HIRES
+    9,  // EDTV 576p HIRES
+    7,  // NTSC 480i HIRES
+    6,  // PAL 576i HIRES
+    5,  // VGA 640x480p @60Hz
+    13, // NTSC 240p (CRT)
+    12, // PAL 256p (CRT)
+};
+
+static const char *ps5MenuVModeNames[PS5_MENU_VMODE_COUNT] = {
+    "Auto (Native)",
+    "PAL 576i @50Hz",
+    "NTSC 480i @60Hz",
+    "EDTV 480p @60Hz",
+    "EDTV 576p @50Hz",
+    "VGA 640x480p @60Hz",
+    "PAL 576i HIRES",
+    "NTSC 480i HIRES",
+    "EDTV 480p HIRES",
+    "EDTV 576p HIRES",
+    "HDTV 720p @60Hz",
+    "HDTV 1080i @60Hz",
+    "PAL 256p (CRT)",
+    "NTSC 240p (CRT)",
+};
+
+static const int ps5GSMCyclePerGame[] = {
+    PS5_GSM_SEL_GLOBAL,
+    PS5_GSM_SEL_OFF,
+    8,  // HDTV 480p @60Hz
+    9,  // HDTV 576p @50Hz
+    10, // HDTV 720p @60Hz
+    11, // HDTV 1080i @60Hz
+    12, // HDTV 1080i NI
+    0,  // NTSC (480i)
+    1,  // NTSC NI
+    2,  // PAL (576i)
+    4,  // PAL @60Hz
+    13, // VGA 640x480p
+    6,  // PS1 NTSC 480p
+    7,  // PS1 PAL 576p
+};
+#define PS5_GSM_CYCLE_PERGAME_COUNT ((int)(sizeof(ps5GSMCyclePerGame) / sizeof(ps5GSMCyclePerGame[0])))
+
+static const char *ps5GSMFieldFixNames[] = {"Global", "Off", "On"};
+#define PS5_GAME_GSM_FIELDFIX_COUNT 3
+
+const char *ps5MenuVModeLabel(int vmode)
+{
+    if (vmode < 0 || vmode >= PS5_MENU_VMODE_COUNT)
+        return ps5MenuVModeNames[0];
+    return ps5MenuVModeNames[vmode];
+}
+
+int ps5MenuVModeStep(int vmode, int direction)
+{
+    int i;
+    int step = (direction < 0) ? (PS5_MENU_VMODE_COUNT - 1) : 1;
+
+    for (i = 0; i < PS5_MENU_VMODE_COUNT; i++) {
+        if (ps5MenuVModeOrder[i] == vmode)
+            return ps5MenuVModeOrder[(i + step) % PS5_MENU_VMODE_COUNT];
+    }
+    return ps5MenuVModeOrder[0];
+}
+
+const char *ps5GameGSMLabel(int selection, char *buf, int bufSize)
+{
+    const char *label = NULL;
+
+    switch (selection) {
+        case PS5_GSM_SEL_GLOBAL: label = "Global"; break;
+        case PS5_GSM_SEL_OFF:    label = "Off (Native)"; break;
+        case 0:  label = "NTSC (480i)"; break;
+        case 1:  label = "NTSC NI"; break;
+        case 2:  label = "PAL (576i)"; break;
+        case 3:  label = "PAL NI"; break;
+        case 4:  label = "PAL @60Hz"; break;
+        case 5:  label = "PAL @60Hz NI"; break;
+        case 6:  label = "PS1 NTSC 480p"; break;
+        case 7:  label = "PS1 PAL 576p"; break;
+        case 8:  label = "HDTV 480p @60Hz"; break;
+        case 9:  label = "HDTV 576p @50Hz"; break;
+        case 10: label = "HDTV 720p @60Hz"; break;
+        case 11: label = "HDTV 1080i @60Hz"; break;
+        case 12: label = "HDTV 1080i NI"; break;
+        case 13: label = "VGA 640x480p"; break;
+        default: break;
+    }
+
+    if (label != NULL) {
+        if (buf != NULL && bufSize > 0)
+            snprintf(buf, bufSize, "%s", label);
+        return (buf != NULL && bufSize > 0) ? buf : label;
+    }
+
+    if (selection >= 14 && selection < 29) {
+        if (buf != NULL && bufSize > 0) {
+            snprintf(buf, bufSize, "GSM Mode #%d", selection);
+            return buf;
+        }
+        return "Custom GSM";
+    }
+
+    if (buf != NULL && bufSize > 0) {
+        snprintf(buf, bufSize, "Off (Native)");
+        return buf;
+    }
+    return "Off (Native)";
+}
+
+int ps5GameGSMStep(int selection, int direction, int allowGlobal)
+{
+    const int *cycle = allowGlobal ? ps5GSMCyclePerGame : (ps5GSMCyclePerGame + 1);
+    int count = allowGlobal ? PS5_GSM_CYCLE_PERGAME_COUNT : (PS5_GSM_CYCLE_PERGAME_COUNT - 1);
+    int i;
+    int step = (direction < 0) ? (count - 1) : 1;
+
+    for (i = 0; i < count; i++) {
+        if (cycle[i] == selection)
+            return cycle[(i + step) % count];
+    }
+
+    return (direction < 0) ? cycle[count - 1] : cycle[0];
+}
+
+static const char *ps5PadDriverNames[] = {"Global", "On", "Off"};
+#define PS5_GAME_PADDRIVER_COUNT 3
+
+static const char *ps5PortModeNames[] = {"Auto (PS2 P1)", "Force USB/BT P1", "USB/BT P2", "USB/BT P1 & P2"};
+static const char *ps5RemapPresetNames[] = {"Default", "Swap X / O", "Swap L1-L2 / R1-R2", "Swap X / Sq", "Custom"};
 
 extern void rmDrawRoundedRect(int x, int y, int w, int h, int r, u64 color);
 extern void rmDrawRoundedRectWide(int x, int y, int w, int h, int r, u64 color);
@@ -119,9 +277,14 @@ static void ps5GameOptionsLoad(config_set_t *configSet)
     int source = SETTINGS_GLOBAL;
     int enableGSM = 0;
     int gsmMode = 0;
+    int fieldFix = 0;
 
     ps5GameCompatMode = 0;
-    ps5GameGSMResolution = 0;
+    ps5GameGSMSelection = PS5_GSM_SEL_GLOBAL;
+    ps5GameGSMFieldFix = 0;
+    ps5GamePadEmuDriver = 0;
+    ps5GamePadEmuPort = 0;
+    ps5GamePadRemap = 0;
 
     if (configSet != NULL)
         configGetInt(configSet, CONFIG_ITEM_COMPAT, &ps5GameCompatMode);
@@ -132,86 +295,68 @@ static void ps5GameOptionsLoad(config_set_t *configSet)
         configGetInt(configSet, CONFIG_ITEM_ENABLEGSM, &enableGSM);
         configGetInt(configSet, CONFIG_ITEM_GSMVMODE, &gsmMode);
         if (enableGSM) {
-            if (gsmMode == 10)
-                ps5GameGSMResolution = 1;
-            else if (gsmMode == 11)
-                ps5GameGSMResolution = 2;
+            if (gsmMode < 0 || gsmMode >= 29)
+                gsmMode = 0;
+            ps5GameGSMSelection = gsmMode;
+            if (configGetInt(configSet, CONFIG_ITEM_GSMFIELDFIX, &fieldFix))
+                ps5GameGSMFieldFix = fieldFix ? 2 : 1;
+        } else {
+            ps5GameGSMSelection = PS5_GSM_SEL_OFF;
         }
-    }
-}
-
-static int drawPS5GameIconAndText(int iconId, const char *text, int font, int x, int y, u64 color)
-{
-    GSTEXTURE *iconTex = thmGetTexture(iconId);
-    int iconW = 0;
-    int iconH = 14;
-    int gap = 6;
-
-    if (iconTex && iconTex->Mem && iconTex->Height > 0) {
-        iconW = (iconTex->Width * iconH) / iconTex->Height;
-        rmDrawPixmap(iconTex, x, y, ALIGN_VCENTER | ALIGN_LEFT, iconW, iconH, 1, color);
-        x += rmWideScale(iconW) + gap;
+    } else if (configSet != NULL) {
+        if (configGetInt(configSet, CONFIG_ITEM_GSMFIELDFIX, &fieldFix))
+            ps5GameGSMFieldFix = fieldFix ? 2 : 1;
     }
 
-    return fntRenderString(font, x, y, ALIGN_VCENTER | ALIGN_LEFT, 0.65f, 0.65f, text, color);
-}
-
-static int drawPS5GameRightIconAndText(int iconId, const char *text, int font, int rightX, int y, u64 color)
-{
-    GSTEXTURE *iconTex = thmGetTexture(iconId);
-    int iconW = 0;
-    int iconH = 14;
-    int gap = 6;
-    int textW = rmUnScaleX(fntCalcDimensions(font, text));
-    int groupX;
-
-    if (iconTex && iconTex->Mem && iconTex->Height > 0)
-        iconW = (iconTex->Width * iconH) / iconTex->Height;
-
-    groupX = rightX - iconW - gap - textW;
-
-    if (iconW > 0)
-        rmDrawPixmap(iconTex, groupX, y, ALIGN_VCENTER | ALIGN_LEFT, iconW, iconH, 1, color);
-
-    fntRenderString(font, groupX + iconW + gap, y, ALIGN_LEFT | ALIGN_VCENTER, 0.65f, 0.65f, text, color);
-    return groupX;
-}
-
-static void drawPS5GameFocusIndicator(int labelX, int rowY)
-{
-    drawPS5FocusPointer(labelX - 22, rowY);
+#ifdef PADEMU
+    if (configSet != NULL) {
+        int padSrc = SETTINGS_GLOBAL;
+        int padEn = 0;
+        int tmp = -1;
+        if (configGetInt(configSet, CONFIG_ITEM_PADEMUSOURCE, &padSrc) && padSrc == SETTINGS_PERGAME) {
+            configGetInt(configSet, CONFIG_ITEM_ENABLEPADEMU, &padEn);
+            ps5GamePadEmuDriver = padEn ? 1 : 2;
+        }
+        if (configGetInt(configSet, CONFIG_ITEM_PADEMU_PORTMODE, &tmp) && tmp >= 0 && tmp < PADEMU_PORTMODE_COUNT)
+            ps5GamePadEmuPort = tmp + 1;
+        if (configGetInt(configSet, CONFIG_ITEM_PADREMAP_PRESET, &tmp) && tmp >= 0 && tmp < PAD_REMAP_PRESET_COUNT)
+            ps5GamePadRemap = tmp + 1;
+    }
+#endif
 }
 
 static void ps5DrawLaunchLoadingTransition(void)
 {
-    GSTEXTURE *loader = thmGetTexture(LOADER_ICON);
     int screenW, screenH;
     int frame;
 
     rmGetScreenExtents(&screenW, &screenH);
 
-    for (frame = 0; frame < 32; frame++) {
+    for (frame = 0; frame < 28; frame++) {
         int alpha;
-        int loaderSize = 14;
-        int loaderX = (screenW - 20 - (loaderSize / 2)) * 4 / rmGetAspectWidth();
-        int loaderY = screenH - 20;
         float angle = (float)frame * 0.22f;
 
         if (frame < 10)
             alpha = (0x80 * frame) / 9;
-        else if (frame < 20)
+        else if (frame < 18)
             alpha = 0x80;
         else
-            alpha = 0x80 - ((0x80 * (frame - 20)) / 11);
+            alpha = 0x80 - ((0x80 * (frame - 18)) / 9);
 
         guiStartFrame();
-        rmDrawRect(0, 0, screenW, screenH, GS_SETREG_RGBA(0, 0, 0, alpha));
-        if (loader && loader->Mem && alpha > 0)
-            rmDrawRotatedPixmap(loader, loaderX, loaderY, loaderSize, loaderSize, angle, GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, alpha));
+        rmDrawRect(0, 0, screenW, screenH, GS_SETREG_RGBA(0, 0, 0, 0x80));
+        if (alpha > 0) {
+            if (p5SkinIsPersona5()) {
+                p5DrawStar((float)(screenW - 28), (float)(screenH - 26), 12.0f, 5.2f, angle, GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, alpha));
+                p5DrawStar((float)(screenW - 28), (float)(screenH - 26), 7.0f, 3.0f, angle, GS_SETREG_RGBA(0xE6, 0x00, 0x12, alpha));
+            } else {
+                rmDrawRoundedRect(screenW - 34, screenH - 32, 12, 12, 6, GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, alpha));
+            }
+        }
         guiEndFrame();
     }
 
-    for (frame = 0; frame < 8; frame++) {
+    for (frame = 0; frame < 6; frame++) {
         guiStartFrame();
         rmDrawRect(0, 0, screenW, screenH, GS_SETREG_RGBA(0, 0, 0, 0x80));
         guiEndFrame();
@@ -220,36 +365,31 @@ static void ps5DrawLaunchLoadingTransition(void)
 
 static void ps5DrawAppLaunchTransition(void)
 {
-    GSTEXTURE *loader = thmGetTexture(LOADER_ICON);
     int screenW, screenH;
     int frame;
 
     rmGetScreenExtents(&screenW, &screenH);
 
-    for (frame = 0; frame < 60; frame++) {
-        int alpha;
-        int loaderAlpha;
-        int loaderSize = 14;
-        int loaderX = (screenW - 20 - (loaderSize / 2)) * 4 / rmGetAspectWidth();
-        int loaderY = screenH - 20;
-        float angle = (float)frame * 0.22f;
-
-        if (frame < 12)
-            alpha = (0x80 * frame) / 11;
-        else
-            alpha = 0x80;
-
-        if (frame < 12)
-            loaderAlpha = (0xFF * frame) / 11;
-        else if (frame < 48)
-            loaderAlpha = 0xFF;
-        else
-            loaderAlpha = 0xFF - ((0xFF * (frame - 48)) / 11);
+    for (frame = 0; frame < 36; frame++) {
+        float t = (float)frame / 35.0f;
+        float wipeX = t * 720.0f;
+        float angle = (float)frame * 0.24f;
 
         guiStartFrame();
-        rmDrawRect(0, 0, screenW, screenH, GS_SETREG_RGBA(0, 0, 0, alpha));
-        if (loader && loader->Mem && loaderAlpha > 0)
-            rmDrawRotatedPixmap(loader, loaderX, loaderY, loaderSize, loaderSize, angle, GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, loaderAlpha));
+        if (p5SkinIsPersona5()) {
+            p5DrawBackdrop(P5_BG_APPS, (unsigned int)frame * 2);
+            rmDrawQuadColor(0.0f, 0.0f, wipeX + 26.0f, 0.0f, 0.0f, 480.0f, wipeX - 104.0f, 480.0f, P5_COL_RED);
+            rmDrawQuadColor(0.0f, 0.0f, wipeX + 12.0f, 0.0f, 0.0f, 480.0f, wipeX - 118.0f, 480.0f, P5_COL_WHITE);
+            rmDrawQuadColor(0.0f, 0.0f, wipeX, 0.0f, 0.0f, 480.0f, wipeX - 130.0f, 480.0f, P5_COL_BLACK);
+            p5DrawStar((float)(screenW - 28), (float)(screenH - 26), 11.0f, 4.8f, angle, P5_COL_WHITE);
+            p5DrawStar((float)(screenW - 28), (float)(screenH - 26), 6.2f, 2.7f, angle, P5_COL_RED);
+        } else {
+            int fadeAlpha = (int)(t * 128.0f);
+            if (fadeAlpha > 0x80)
+                fadeAlpha = 0x80;
+            rmDrawRect(0, 0, screenW, screenH, GS_SETREG_RGBA(0, 0, 0, 0x80));
+            rmDrawRoundedRect(screenW - 34, screenH - 32, 12, 12, 6, GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80 - (fadeAlpha / 2)));
+        }
         guiEndFrame();
     }
 }
@@ -264,21 +404,78 @@ static void ps5GameOptionsSave(config_set_t *configSet)
     else
         configRemoveKey(configSet, CONFIG_ITEM_COMPAT);
 
-    if (ps5GameGSMResolution == 0) {
+    if (ps5GameGSMSelection == PS5_GSM_SEL_GLOBAL) {
         configRemoveKey(configSet, CONFIG_ITEM_GSMSOURCE);
+        configRemoveKey(configSet, CONFIG_ITEM_ENABLEGSM);
+        configRemoveKey(configSet, CONFIG_ITEM_GSMVMODE);
+        configRemoveKey(configSet, CONFIG_ITEM_GSMXOFFSET);
+        configRemoveKey(configSet, CONFIG_ITEM_GSMYOFFSET);
+        if (ps5GameGSMFieldFix == 0)
+            configRemoveKey(configSet, CONFIG_ITEM_GSMFIELDFIX);
+        else
+            configSetInt(configSet, CONFIG_ITEM_GSMFIELDFIX, ps5GameGSMFieldFix == 2 ? 1 : 0);
+    } else if (ps5GameGSMSelection == PS5_GSM_SEL_OFF) {
+        configSetInt(configSet, CONFIG_ITEM_GSMSOURCE, SETTINGS_PERGAME);
         configRemoveKey(configSet, CONFIG_ITEM_ENABLEGSM);
         configRemoveKey(configSet, CONFIG_ITEM_GSMVMODE);
         configRemoveKey(configSet, CONFIG_ITEM_GSMXOFFSET);
         configRemoveKey(configSet, CONFIG_ITEM_GSMYOFFSET);
         configRemoveKey(configSet, CONFIG_ITEM_GSMFIELDFIX);
     } else {
+        int gsmMode = (ps5GameGSMSelection >= 0 && ps5GameGSMSelection < 29) ? ps5GameGSMSelection : 0;
         configSetInt(configSet, CONFIG_ITEM_GSMSOURCE, SETTINGS_PERGAME);
         configSetInt(configSet, CONFIG_ITEM_ENABLEGSM, 1);
-        configSetInt(configSet, CONFIG_ITEM_GSMVMODE, ps5GameResolutionGSMModes[ps5GameGSMResolution]);
-        configRemoveKey(configSet, CONFIG_ITEM_GSMXOFFSET);
-        configRemoveKey(configSet, CONFIG_ITEM_GSMYOFFSET);
-        configRemoveKey(configSet, CONFIG_ITEM_GSMFIELDFIX);
+        configSetInt(configSet, CONFIG_ITEM_GSMVMODE, gsmMode);
+        if (ps5GameGSMFieldFix == 0)
+            configRemoveKey(configSet, CONFIG_ITEM_GSMFIELDFIX);
+        else
+            configSetInt(configSet, CONFIG_ITEM_GSMFIELDFIX, ps5GameGSMFieldFix == 2 ? 1 : 0);
     }
+
+#ifdef PADEMU
+    if (ps5GamePadEmuDriver == 0) {
+        configRemoveKey(configSet, CONFIG_ITEM_PADEMUSOURCE);
+        configRemoveKey(configSet, CONFIG_ITEM_ENABLEPADEMU);
+        configRemoveKey(configSet, CONFIG_ITEM_PADEMUSETTINGS);
+    } else if (ps5GamePadEmuDriver == 1) {
+        int globalCtrl = guiGameGetPadEmuGlobalController();
+        int modeByte = (globalCtrl == 2) ? 1 : 0;
+        configSetInt(configSet, CONFIG_ITEM_PADEMUSOURCE, SETTINGS_PERGAME);
+        configSetInt(configSet, CONFIG_ITEM_ENABLEPADEMU, 1);
+        configSetInt(configSet, CONFIG_ITEM_PADEMUSETTINGS, modeByte | (1 << 8) | (1 << 16));
+    } else {
+        configSetInt(configSet, CONFIG_ITEM_PADEMUSOURCE, SETTINGS_PERGAME);
+        configSetInt(configSet, CONFIG_ITEM_ENABLEPADEMU, 0);
+        configRemoveKey(configSet, CONFIG_ITEM_PADEMUSETTINGS);
+    }
+
+    if (ps5GamePadEmuPort == 0) {
+        configRemoveKey(configSet, CONFIG_ITEM_PADEMU_PORTMODE);
+    } else {
+        configSetInt(configSet, CONFIG_ITEM_PADEMU_PORTMODE, ps5GamePadEmuPort - 1);
+    }
+
+    if (ps5GamePadRemap == 0) {
+        configRemoveKey(configSet, CONFIG_ITEM_PADREMAP_PRESET);
+        configRemoveKey(configSet, CONFIG_ITEM_PADREMAP_LO);
+        configRemoveKey(configSet, CONFIG_ITEM_PADREMAP_HI);
+    } else {
+        int preset = ps5GamePadRemap - 1;
+        uint32_t lo = PAD_REMAP_IDENTITY_LO;
+        uint32_t hi = PAD_REMAP_IDENTITY_HI;
+        if (preset == PAD_REMAP_PRESET_CUSTOM) {
+            unsigned int glo = PAD_REMAP_IDENTITY_LO, ghi = PAD_REMAP_IDENTITY_HI;
+            guiGameGetPadRemapGlobal(&glo, &ghi);
+            lo = glo;
+            hi = ghi;
+        } else {
+            padRemapGetPresetMasks(preset, &lo, &hi);
+        }
+        configSetInt(configSet, CONFIG_ITEM_PADREMAP_PRESET, preset);
+        configSetInt(configSet, CONFIG_ITEM_PADREMAP_LO, (int)lo);
+        configSetInt(configSet, CONFIG_ITEM_PADREMAP_HI, (int)hi);
+    }
+#endif
 
     configSetInt(configSet, CONFIG_ITEM_CONFIGSOURCE, CONFIG_SOURCE_USER);
 }
@@ -473,7 +670,13 @@ void menuInitGameMenu(void)
         submenuDestroy(&gameMenu);
 
     if (gPS5Mode) {
-        submenuAppendItem(&gameMenu, -1, "Resolution", GAME_PS5_GSM_RESOLUTION, -1);
+        submenuAppendItem(&gameMenu, -1, "Game Resolution", GAME_PS5_GSM_RESOLUTION, -1);
+        submenuAppendItem(&gameMenu, -1, "GSM Field Fix", GAME_PS5_GSM_FIELDFIX, -1);
+#ifdef PADEMU
+        submenuAppendItem(&gameMenu, -1, "USB/BT Driver", GAME_PS5_PADEMU_DRIVER, -1);
+        submenuAppendItem(&gameMenu, -1, "Player Slot", GAME_PS5_PADEMU_PORT, -1);
+        submenuAppendItem(&gameMenu, -1, "Button Remap", GAME_PS5_PADEMU_REMAP, -1);
+#endif
         submenuAppendItem(&gameMenu, -1, "Mode 1", GAME_PS5_MODE_BASE, -1);
         submenuAppendItem(&gameMenu, -1, "Mode 2", GAME_PS5_MODE_BASE + 1, -1);
         submenuAppendItem(&gameMenu, -1, "Mode 3", GAME_PS5_MODE_BASE + 2, -1);
@@ -1226,6 +1429,10 @@ int menuCheckParentalLock(void)
 }
 
 int gPS5SavedVMode = -1;
+int gPS5SavedGameGSM = PS5_GSM_SEL_OFF;
+int gPS5TempGameGSM = PS5_GSM_SEL_OFF;
+int gPS5SavedUiSkin = -1;
+int gPS5TempUiSkin = PS5_SKIN_PERSONA5;
 int gPS5SavedUISound = -1;
 int gPS5TempUISound = 1;
 int gPS5SavedShowCoverImages = -1;
@@ -1238,6 +1445,226 @@ int gPS5SavedSelectButton = -1;
 int gPS5TempSelectButton = KEY_CIRCLE;
 int gPS5SavedControllerType = -1;
 int gPS5TempControllerType = 0;
+int gPS5SavedPortMode = -1;
+int gPS5TempPortMode = 0;
+int gPS5SavedRemapPreset = -1;
+int gPS5TempRemapPreset = 0;
+unsigned int gPS5SavedRemapLo = PAD_REMAP_IDENTITY_LO;
+unsigned int gPS5SavedRemapHi = PAD_REMAP_IDENTITY_HI;
+unsigned int gPS5TempRemapLo = PAD_REMAP_IDENTITY_LO;
+unsigned int gPS5TempRemapHi = PAD_REMAP_IDENTITY_HI;
+int gPS5RemapOverlayVisible = 0;
+int gPS5RemapOverlaySel = 0;
+int gPS5BtManagerVisible = 0;
+int gPS5BtManagerSel = 0;
+char gPS5BtManagerDongle[96] = "Dongle: Not detected";
+char gPS5BtManagerPaired[96] = "Paired: None";
+char gPS5BtManagerStatus[128] = "Put BT pad in pairing mode and press Scan.";
+int gPS5BtScanScanning = 0;
+int gPS5BtScanCount = 0;
+char gPS5BtScanLabels[6][64];
+static u8 gPS5BtScanAddrs[6][6];
+static unsigned int gPS5BtLastPollFrame = 0;
+
+int gPS5FmcbOverlayVisible = 0;
+int gPS5FmcbOverlaySel = 0;
+int gPS5FmcbSlot = -1;
+int gPS5FmcbEnabled = 0;
+int gPS5FmcbHasBackup = 0;
+int gPS5FmcbBootIsUsb = 0;
+int gPS5FmcbUsbCnfWarn = 0;
+char gPS5FmcbCnfPath[64] = "";
+static char gPS5FmcbBakPath[72] = "";
+char gPS5FmcbBootElf[256] = "";
+char gPS5FmcbCurrentE1[256] = "";
+char gPS5FmcbStatus[160] = "Configure FreeMcBoot auto-boot.";
+static char gPS5FmcbReadBuf[32768];
+static char gPS5FmcbWriteBuf[32768];
+
+static int ps5FmcbFileExists(const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    close(fd);
+    return 1;
+}
+
+static int ps5FmcbReadAll(const char *path, char *buf, int bufSize)
+{
+    int fd, total = 0, r;
+
+    if (path == NULL || buf == NULL || bufSize <= 1)
+        return -1;
+
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+
+    while (total < bufSize - 1) {
+        r = read(fd, buf + total, bufSize - 1 - total);
+        if (r <= 0)
+            break;
+        total += r;
+    }
+
+    if (total == bufSize - 1) {
+        char extra;
+        if (read(fd, &extra, 1) > 0) {
+            close(fd);
+            buf[0] = '\0';
+            return -2;
+        }
+    }
+
+    close(fd);
+    buf[total] = '\0';
+    return total;
+}
+
+static int ps5FmcbWriteAll(const char *path, const char *data, int len)
+{
+    int fd, written = 0, w;
+
+    if (path == NULL || data == NULL || len <= 0)
+        return 0;
+
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0)
+        return 0;
+
+    while (written < len) {
+        w = write(fd, data + written, len - written);
+        if (w <= 0) {
+            close(fd);
+            return 0;
+        }
+        written += w;
+    }
+
+    close(fd);
+    return 1;
+}
+
+static void ps5FmcbProbe(void)
+{
+    int len;
+
+    gPS5FmcbSlot = -1;
+    gPS5FmcbEnabled = 0;
+    gPS5FmcbHasBackup = 0;
+    gPS5FmcbBootIsUsb = 0;
+    gPS5FmcbCnfPath[0] = '\0';
+    gPS5FmcbBakPath[0] = '\0';
+    gPS5FmcbCurrentE1[0] = '\0';
+
+    fmcbNormalizeBootPath(gBootPath, gPS5FmcbBootElf, sizeof(gPS5FmcbBootElf), &gPS5FmcbBootIsUsb);
+    gPS5FmcbUsbCnfWarn = ps5FmcbFileExists("mass0:/SYS-CONF/FREEMCB.CNF") || ps5FmcbFileExists("mass0:/FREEMCB.CNF");
+
+    if (ps5FmcbFileExists("mc0:/SYS-CONF/FREEMCB.CNF")) {
+        gPS5FmcbSlot = 0;
+        snprintf(gPS5FmcbCnfPath, sizeof(gPS5FmcbCnfPath), "mc0:/SYS-CONF/FREEMCB.CNF");
+        snprintf(gPS5FmcbBakPath, sizeof(gPS5FmcbBakPath), "mc0:/SYS-CONF/FREEMCB.CNF.BAK");
+    } else if (ps5FmcbFileExists("mc1:/SYS-CONF/FREEMCB.CNF")) {
+        gPS5FmcbSlot = 1;
+        snprintf(gPS5FmcbCnfPath, sizeof(gPS5FmcbCnfPath), "mc1:/SYS-CONF/FREEMCB.CNF");
+        snprintf(gPS5FmcbBakPath, sizeof(gPS5FmcbBakPath), "mc1:/SYS-CONF/FREEMCB.CNF.BAK");
+    }
+
+    if (gPS5FmcbSlot < 0) {
+        snprintf(gPS5FmcbStatus, sizeof(gPS5FmcbStatus), "FREEMCB.CNF not found on mc0 or mc1.");
+        return;
+    }
+
+    gPS5FmcbHasBackup = ps5FmcbFileExists(gPS5FmcbBakPath);
+    len = ps5FmcbReadAll(gPS5FmcbCnfPath, gPS5FmcbReadBuf, sizeof(gPS5FmcbReadBuf));
+    if (len < 0) {
+        snprintf(gPS5FmcbStatus, sizeof(gPS5FmcbStatus), "Failed to read %s", gPS5FmcbCnfPath);
+        return;
+    }
+
+    fmcbExtractKeyValue(gPS5FmcbReadBuf, "LK_Auto_E1", gPS5FmcbCurrentE1, sizeof(gPS5FmcbCurrentE1));
+    if (gPS5FmcbBootElf[0] != '\0' && fmcbStrCaseEq(gPS5FmcbCurrentE1, gPS5FmcbBootElf))
+        gPS5FmcbEnabled = 1;
+
+    if (gPS5FmcbBootElf[0] == '\0') {
+        snprintf(gPS5FmcbStatus, sizeof(gPS5FmcbStatus), "Unsupported boot ELF: %s", gBootPath[0] ? gBootPath : "(unknown)");
+    } else if (gPS5FmcbUsbCnfWarn) {
+        snprintf(gPS5FmcbStatus, sizeof(gPS5FmcbStatus), "Note: FREEMCB.CNF also exists on USB (may override MC).");
+    } else if (gPS5FmcbEnabled) {
+        snprintf(gPS5FmcbStatus, sizeof(gPS5FmcbStatus), "Active! Boots %s (fallback: OSDSYS).", gPS5FmcbBootElf);
+    } else {
+        snprintf(gPS5FmcbStatus, sizeof(gPS5FmcbStatus), "Ready. Fallback without USB: OSDSYS.");
+    }
+}
+
+static void ps5FmcbApply(int action)
+{
+    int srcLen, outLen;
+
+    if (gPS5FmcbSlot < 0) {
+        snprintf(gPS5FmcbStatus, sizeof(gPS5FmcbStatus), "Error: FREEMCB.CNF not found on mc0 or mc1.");
+        return;
+    }
+
+    if (action == 2) {
+        if (!gPS5FmcbHasBackup) {
+            snprintf(gPS5FmcbStatus, sizeof(gPS5FmcbStatus), "No backup file (FREEMCB.CNF.BAK) found.");
+            return;
+        }
+        srcLen = ps5FmcbReadAll(gPS5FmcbBakPath, gPS5FmcbReadBuf, sizeof(gPS5FmcbReadBuf));
+        if (srcLen <= 0 || !ps5FmcbWriteAll(gPS5FmcbCnfPath, gPS5FmcbReadBuf, srcLen)) {
+            snprintf(gPS5FmcbStatus, sizeof(gPS5FmcbStatus), "Failed to restore backup to Memory Card.");
+            return;
+        }
+        ps5FmcbProbe();
+        snprintf(gPS5FmcbStatus, sizeof(gPS5FmcbStatus), "Restored original FREEMCB.CNF from backup.");
+        return;
+    }
+
+    if (action == 1 && gPS5FmcbBootElf[0] == '\0') {
+        snprintf(gPS5FmcbStatus, sizeof(gPS5FmcbStatus), "Cannot enable: launch PS2L from USB or MC first.");
+        return;
+    }
+
+    srcLen = ps5FmcbReadAll(gPS5FmcbCnfPath, gPS5FmcbReadBuf, sizeof(gPS5FmcbReadBuf));
+    if (srcLen <= 0) {
+        snprintf(gPS5FmcbStatus, sizeof(gPS5FmcbStatus), "Failed to read %s", gPS5FmcbCnfPath);
+        return;
+    }
+
+    /* Create one-time backup of original FREEMCB.CNF before first edit */
+    if (!ps5FmcbFileExists(gPS5FmcbBakPath)) {
+        if (!ps5FmcbWriteAll(gPS5FmcbBakPath, gPS5FmcbReadBuf, srcLen)) {
+            snprintf(gPS5FmcbStatus, sizeof(gPS5FmcbStatus), "Failed creating backup (check MC free space).");
+            return;
+        }
+    }
+
+    outLen = fmcbBuildUpdatedCnf(gPS5FmcbReadBuf, action == 1, gPS5FmcbBootElf, gPS5FmcbWriteBuf, sizeof(gPS5FmcbWriteBuf));
+    if (outLen <= 0) {
+        snprintf(gPS5FmcbStatus, sizeof(gPS5FmcbStatus), "Failed updating FREEMCB.CNF (file too large).");
+        return;
+    }
+
+    if (!ps5FmcbWriteAll(gPS5FmcbCnfPath, gPS5FmcbWriteBuf, outLen)) {
+        snprintf(gPS5FmcbStatus, sizeof(gPS5FmcbStatus), "Write error on %s", gPS5FmcbCnfPath);
+        return;
+    }
+
+    ps5FmcbProbe();
+    if (action == 1) {
+        if (gPS5FmcbEnabled)
+            snprintf(gPS5FmcbStatus, sizeof(gPS5FmcbStatus), "Saved! Auto-boots %s (fallback: OSDSYS).", gPS5FmcbBootElf);
+        else
+            snprintf(gPS5FmcbStatus, sizeof(gPS5FmcbStatus), "Verification failed after writing FREEMCB.CNF.");
+    } else {
+        if (fmcbStrCaseEq(gPS5FmcbCurrentE1, "OSDSYS"))
+            snprintf(gPS5FmcbStatus, sizeof(gPS5FmcbStatus), "Disabled! FreeMcBoot now boots to OSDSYS.");
+        else
+            snprintf(gPS5FmcbStatus, sizeof(gPS5FmcbStatus), "Verification failed after disabling Auto-Boot.");
+    }
+}
 int gPS5ControllerLogVisible = 0;
 int gPS5ControllerLogStep = 0;
 int gPS5ControllerLogCaptured = 0;
@@ -1253,26 +1680,11 @@ char gPS5ControllerLogRaw[160] = "Raw: no input";
 char gPS5ControllerLogDs2[160] = "DS2: no data";
 char gPS5ControllerLogStatus[96] = "Cross: capture  Square: save  Triangle: nav test  Circle: close";
 char gPS5ControllerLogLines[20][192];
-int gPS5SmbSettingsSel = 0;
-int gPS5TempEthEnabled = 0;
-int gPS5TempSmbAddressType = 0;
-int gPS5TempSmbDhcp = 1;
-int gPS5TempSmbPort = 445;
-int gPS5TempSmbCache = 16;
-char gPS5TempSmbIp[16] = "192.168.1.10";
-char gPS5TempSmbName[17] = "";
-char gPS5TempSmbShare[32] = "";
-char gPS5TempSmbUser[32] = "";
-char gPS5TempSmbPassword[32] = "";
-char gPS5TempSmbPrefix[32] = "";
-static volatile int gPS5SmbPromptState = 0; // 0 = can ask, 1 = answered, 2 = loading
-static volatile int gPS5SmbLoadStatus = 0;
-static volatile int gPS5SmbRefreshQueued = 0;
-static int gPS5SmbHadGamesBeforeLoad = 0;
-static unsigned int gPS5SmbAutoStartFrame = 0;
-static unsigned int gPS5SmbManualRefreshFrame = 0;
-static unsigned int gPS5SmbRetryFrame = 0;
-volatile int gPS5SmbUiLoading = 0;
+int gPS5UdpfsSettingsSel = 0;
+int gPS5TempUdpfsEnabled = 0;
+char gPS5TempUdpfsIp[16] = "192.168.1.10";
+char gPS5TempUdpfsPrefix[32] = "";
+volatile int gPS5UdpfsUiLoading = 0;
 
 volatile int gPS5AppsLoading = 0;
 int gPS5AppsScanned = 0;
@@ -1283,15 +1695,12 @@ ps5_app_item_t gPS5Apps[PS5_APPS_MAX_ITEMS];
 ps5_app_group_t gPS5AppGroups[PS5_APPS_MAX_GROUPS];
 static volatile int gPS5AppsScanQueued = 0;
 
-static void ps5CheckSmbConnectionTask(void);
-int gPS5SmbDialogState = 0; // 0 = hidden, 1 = confirm, 2 = loading, 3 = info, 4 = error
-int gPS5SmbDialogFocus = 1; // 1 = Yes, 0 = No
-char gPS5SmbDialogMessage[128] = "";
+static void ps5CheckUdpfsConnectionTask(void);
+static void ps5ApplyUdpfsSettingsTask(void);
+int gPS5UdpfsCheckDialogState = 0; // 0 = hidden, 1 = testing, 2 = success, 3 = error
+char gPS5UdpfsCheckDialogMessage[256] = "";
+static int gPS5UdpfsCheckResult = 0;
 
-int gPS5SmbCheckDialogState = 0; // 0 = hidden, 1 = testing, 2 = success, 3 = error
-char gPS5SmbCheckDialogMessage[256] = "";
-
-static void ps5LoadSmbGamesTask(void);
 extern int bdmIsDeviceLoading(void);
 
 static const char *ps5ControllerLogSteps[] = {
@@ -1380,53 +1789,17 @@ static int ps5GetXboxUsbDs2Report(u8 *ds2)
 #endif
 }
 
-static int ps5AppsNameEndsWithElf(const char *name)
+#define PS5_APPS_MC_BATCH_SIZE  64
+#define PS5_APPS_SCAN_QUEUE_MAX 128
+
+typedef struct
 {
-    int len;
+    char path[PS5_APPS_PATH_MAX];
+    int depth;
+} ps5_apps_queue_item_t;
 
-    if (name == NULL)
-        return 0;
-
-    len = strlen(name);
-    if (len < 4)
-        return 0;
-
-    name += len - 4;
-    return name[0] == '.' &&
-           (name[1] == 'e' || name[1] == 'E') &&
-           (name[2] == 'l' || name[2] == 'L') &&
-           (name[3] == 'f' || name[3] == 'F');
-}
-
-static const char *ps5AppsBaseName(const char *path)
-{
-    const char *base = path;
-    const char *p;
-
-    if (path == NULL)
-        return "";
-
-    for (p = path; *p; p++) {
-        if (*p == '/' || *p == '\\' || *p == ':')
-            base = p + 1;
-    }
-
-    return base;
-}
-
-static void ps5AppsJoinPath(char *dst, int dstSize, const char *dir, const char *name)
-{
-    int len;
-
-    if (dstSize <= 0)
-        return;
-
-    len = strlen(dir);
-    if (len > 0 && (dir[len - 1] == '/' || dir[len - 1] == '\\' || (dir[len - 1] == ':' && strncmp(dir, "pfs", 3) == 0)))
-        snprintf(dst, dstSize, "%s%s", dir, name);
-    else
-        snprintf(dst, dstSize, "%s/%s", dir, name);
-}
+static sceMcTblGetDir gPS5McDirTable[PS5_APPS_MC_BATCH_SIZE] __attribute__((aligned(64)));
+static ps5_apps_queue_item_t gPS5AppsScanQueue[PS5_APPS_SCAN_QUEUE_MAX];
 
 static int ps5AppsFindOrAddGroup(const char *title)
 {
@@ -1449,63 +1822,169 @@ static int ps5AppsFindOrAddGroup(const char *title)
 static void ps5AppsAddItem(int group, const char *path)
 {
     ps5_app_item_t *app;
+    int i;
 
     if (group < 0 || gPS5AppsItemCount >= PS5_APPS_MAX_ITEMS || path == NULL || path[0] == '\0')
         return;
 
+    for (i = 0; i < gPS5AppsItemCount; i++) {
+        if (strcmp(gPS5Apps[i].path, path) == 0)
+            return;
+    }
+
     app = &gPS5Apps[gPS5AppsItemCount++];
     memset(app, 0, sizeof(*app));
     strncpy(app->path, path, sizeof(app->path) - 1);
-    strncpy(app->name, ps5AppsBaseName(path), sizeof(app->name) - 1);
+    ps5AppsFormatDisplayName(app->name, sizeof(app->name), path);
     app->group = group;
     gPS5AppGroups[group].count++;
 }
 
-static void ps5AppsScanDirectory(const char *dirPath, int group, int depth)
+static void ps5AppsScanMemoryCard(const char *title, int port)
 {
-    DIR *dir;
-    struct dirent *entry;
+    int mcType = 0, mcFree = 0, format = 0, ret = 0;
+    int head = 0, tail = 0;
+    int group = -1;
 
-    if (dirPath == NULL || depth > PS5_APPS_SCAN_MAX_DEPTH || gPS5AppsItemCount >= PS5_APPS_MAX_ITEMS)
-        return;
-
-    dir = opendir(dirPath);
-    if (dir == NULL)
-        return;
-
-    while ((entry = readdir(dir)) != NULL && gPS5AppsItemCount < PS5_APPS_MAX_ITEMS) {
-        char path[PS5_APPS_PATH_MAX];
-
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
-            continue;
-
-        ps5AppsJoinPath(path, sizeof(path), dirPath, entry->d_name);
-
-        if (entry->d_type == DT_DIR)
-            ps5AppsScanDirectory(path, group, depth + 1);
-        else if (ps5AppsNameEndsWithElf(entry->d_name))
-            ps5AppsAddItem(group, path);
+    mcGetInfo(port, 0, &mcType, &mcFree, &format);
+    mcSync(0, NULL, &ret);
+    if (ret == sceMcResChangedCard) {
+        mcGetInfo(port, 0, &mcType, &mcFree, &format);
+        mcSync(0, NULL, &ret);
     }
 
-    closedir(dir);
+    if ((ret != sceMcResSucceed && ret != sceMcResChangedCard) ||
+        mcType != sceMcTypePS2 || format != MC_FORMATTED)
+        return;
+
+    gPS5AppsScanQueue[0].path[0] = '\0';
+    gPS5AppsScanQueue[0].depth = 0;
+    tail = 1;
+
+    while (head < tail && gPS5AppsItemCount < PS5_APPS_MAX_ITEMS) {
+        char curRel[PS5_APPS_PATH_MAX];
+        char pattern[PS5_APPS_PATH_MAX];
+        int curDepth = gPS5AppsScanQueue[head].depth;
+        unsigned int mode = 0;
+
+        strncpy(curRel, gPS5AppsScanQueue[head].path, sizeof(curRel) - 1);
+        curRel[sizeof(curRel) - 1] = '\0';
+        head++;
+
+        if (curDepth > PS5_APPS_SCAN_MAX_DEPTH)
+            continue;
+
+        if (!ps5AppsMcBuildPattern(pattern, sizeof(pattern), curRel))
+            continue;
+
+        while (gPS5AppsItemCount < PS5_APPS_MAX_ITEMS) {
+            int i;
+
+            mcGetDir(port, 0, pattern, mode, PS5_APPS_MC_BATCH_SIZE, gPS5McDirTable);
+            mcSync(0, NULL, &ret);
+            if (ret <= 0)
+                break;
+
+            for (i = 0; i < ret && gPS5AppsItemCount < PS5_APPS_MAX_ITEMS; i++) {
+                char entryName[33];
+                char childRel[PS5_APPS_PATH_MAX];
+
+                ps5AppsMcCopyEntryName(entryName, gPS5McDirTable[i].EntryName);
+                if (entryName[0] == '\0' || strcmp(entryName, ".") == 0 || strcmp(entryName, "..") == 0)
+                    continue;
+
+                if (!ps5AppsMcBuildChildRelPath(childRel, sizeof(childRel), curRel, entryName))
+                    continue;
+
+                if (ps5AppsMcIsSubdir(gPS5McDirTable[i].AttrFile)) {
+                    if (curDepth + 1 <= PS5_APPS_SCAN_MAX_DEPTH && tail < PS5_APPS_SCAN_QUEUE_MAX) {
+                        strncpy(gPS5AppsScanQueue[tail].path, childRel, sizeof(gPS5AppsScanQueue[tail].path) - 1);
+                        gPS5AppsScanQueue[tail].path[sizeof(gPS5AppsScanQueue[tail].path) - 1] = '\0';
+                        gPS5AppsScanQueue[tail].depth = curDepth + 1;
+                        tail++;
+                    }
+                } else if (ps5AppsNameEndsWithElf(entryName)) {
+                    char fullPath[PS5_APPS_PATH_MAX];
+
+                    if (ps5AppsMcBuildFullPath(fullPath, sizeof(fullPath), port, childRel)) {
+                        if (group < 0)
+                            group = ps5AppsFindOrAddGroup(title);
+                        if (group >= 0)
+                            ps5AppsAddItem(group, fullPath);
+                    }
+                }
+            }
+
+            if (ret < PS5_APPS_MC_BATCH_SIZE)
+                break;
+            mode = 1;
+        }
+    }
 }
 
 static void ps5AppsScanRoot(const char *title, const char *root)
 {
-    DIR *dir;
-    int group;
+    int head = 0, tail = 0;
+    int group = -1;
 
     if (root == NULL || root[0] == '\0')
         return;
 
-    dir = opendir(root);
-    if (dir == NULL)
-        return;
-    closedir(dir);
+    strncpy(gPS5AppsScanQueue[0].path, root, sizeof(gPS5AppsScanQueue[0].path) - 1);
+    gPS5AppsScanQueue[0].path[sizeof(gPS5AppsScanQueue[0].path) - 1] = '\0';
+    gPS5AppsScanQueue[0].depth = 0;
+    tail = 1;
 
-    group = ps5AppsFindOrAddGroup(title);
-    if (group >= 0)
-        ps5AppsScanDirectory(root, group, 0);
+    while (head < tail && gPS5AppsItemCount < PS5_APPS_MAX_ITEMS) {
+        char curDir[PS5_APPS_PATH_MAX];
+        int curDepth = gPS5AppsScanQueue[head].depth;
+        DIR *dir;
+        struct dirent *entry;
+
+        strncpy(curDir, gPS5AppsScanQueue[head].path, sizeof(curDir) - 1);
+        curDir[sizeof(curDir) - 1] = '\0';
+        head++;
+
+        if (curDepth > PS5_APPS_SCAN_MAX_DEPTH)
+            continue;
+
+        dir = opendir(curDir);
+        if (dir == NULL)
+            continue;
+
+        while ((entry = readdir(dir)) != NULL && gPS5AppsItemCount < PS5_APPS_MAX_ITEMS) {
+            char path[PS5_APPS_PATH_MAX];
+            int isDir;
+
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+                continue;
+
+            ps5AppsJoinPath(path, sizeof(path), curDir, entry->d_name);
+
+            isDir = (entry->d_type == DT_DIR);
+            if (!isDir && entry->d_type == 0) {
+                struct stat st;
+                if (stat(path, &st) == 0 && S_ISDIR(st.st_mode))
+                    isDir = 1;
+            }
+
+            if (isDir) {
+                if (curDepth + 1 <= PS5_APPS_SCAN_MAX_DEPTH && tail < PS5_APPS_SCAN_QUEUE_MAX) {
+                    strncpy(gPS5AppsScanQueue[tail].path, path, sizeof(gPS5AppsScanQueue[tail].path) - 1);
+                    gPS5AppsScanQueue[tail].path[sizeof(gPS5AppsScanQueue[tail].path) - 1] = '\0';
+                    gPS5AppsScanQueue[tail].depth = curDepth + 1;
+                    tail++;
+                }
+            } else if (ps5AppsNameEndsWithElf(entry->d_name)) {
+                if (group < 0)
+                    group = ps5AppsFindOrAddGroup(title);
+                if (group >= 0)
+                    ps5AppsAddItem(group, path);
+            }
+        }
+
+        closedir(dir);
+    }
 }
 
 static const char *ps5AppsBdmDeviceLabel(item_list_t *support)
@@ -1541,8 +2020,8 @@ static void ps5AppsScanTask(void)
     memset(gPS5Apps, 0, sizeof(gPS5Apps));
     memset(gPS5AppGroups, 0, sizeof(gPS5AppGroups));
 
-    ps5AppsScanRoot("Memory Card 1", "mc0:/");
-    ps5AppsScanRoot("Memory Card 2", "mc1:/");
+    ps5AppsScanMemoryCard("Memory Card 1", 0);
+    ps5AppsScanMemoryCard("Memory Card 2", 1);
 
     for (i = 0; i < MAX_BDM_DEVICES; i++) {
         item_list_t *support = bdmGetDeviceObject(i);
@@ -1646,6 +2125,63 @@ static void ps5UpdateControllerBridgeStatus(const u8 *data)
     u16 lt, rt;
     int lx, ly;
 
+    if (data[0] == 0x00 && data[1] == 0x14) {
+        if (data[2] & 0x01)
+            padData |= PAD_UP;
+        if (data[2] & 0x02)
+            padData |= PAD_DOWN;
+        if (data[2] & 0x04)
+            padData |= PAD_LEFT;
+        if (data[2] & 0x08)
+            padData |= PAD_RIGHT;
+        if (data[2] & 0x10)
+            padData |= PAD_START;
+        if (data[2] & 0x20)
+            padData |= PAD_SELECT;
+        if (data[2] & 0x40)
+            padData |= PAD_L3;
+        if (data[2] & 0x80)
+            padData |= PAD_R3;
+
+        if (data[3] & 0x01)
+            padData |= PAD_L1;
+        if (data[3] & 0x02)
+            padData |= PAD_R1;
+        if (data[3] & 0x10)
+            padData |= PAD_CROSS;
+        if (data[3] & 0x20)
+            padData |= PAD_CIRCLE;
+        if (data[3] & 0x40)
+            padData |= PAD_SQUARE;
+        if (data[3] & 0x80)
+            padData |= PAD_TRIANGLE;
+
+        if (data[4] > 0)
+            padData |= PAD_L2;
+        if (data[5] > 0)
+            padData |= PAD_R2;
+
+        lx = (short)((data[7] << 8) | data[6]);
+        ly = (short)((data[9] << 8) | data[8]);
+        if (lx < -8192)
+            padData |= PAD_LEFT;
+        else if (lx > 8192)
+            padData |= PAD_RIGHT;
+        if (ly > 8192)
+            padData |= PAD_UP;
+        else if (ly < -8192)
+            padData |= PAD_DOWN;
+
+        gPS5ControllerLogBridgePadData = padData;
+        if (!gPS5ControllerLogVisible)
+            gPS5XboxNavPadData = padData;
+        if (padData)
+            snprintf(gPS5ControllerLogBridge, sizeof(gPS5ControllerLogBridge), "Bridge: XInput paddata=0x%04X%s", padData & 0xFFFF, gPS5ControllerLogNavTestEnabled ? " (nav on)" : "");
+        else
+            snprintf(gPS5ControllerLogBridge, sizeof(gPS5ControllerLogBridge), "Bridge: valid XInput packet, neutral%s", gPS5ControllerLogNavTestEnabled ? " (nav on)" : "");
+        return;
+    }
+
     if (data[0] != 0x20) {
         gPS5ControllerLogBridgePadData = 0;
         if (!gPS5ControllerLogVisible)
@@ -1711,6 +2247,8 @@ static void ps5UpdateControllerBridgeStatus(const u8 *data)
         snprintf(gPS5ControllerLogBridge, sizeof(gPS5ControllerLogBridge), "Bridge: valid input packet, neutral%s", gPS5ControllerLogNavTestEnabled ? " (nav on)" : "");
 }
 
+static unsigned int ps5Ds2ReportToPadData(const u8 *ds2);
+
 static void ps5UpdateControllerLiveStatus(void)
 {
     u8 raw[72];
@@ -1733,17 +2271,116 @@ static void ps5UpdateControllerLiveStatus(void)
     }
 
     data = raw + 8;
-    ps5UpdateControllerBridgeStatus(data);
-    if (data[0] != 0x20) {
-        if (data[0] || data[1] || data[2] || data[3])
-            snprintf(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), "Pressed: non-input packet b0-b9=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+    {
+        unsigned int vid = raw[0] | (raw[1] << 8);
+        unsigned int pid = raw[2] | (raw[3] << 8);
+        int isXinput = ((raw[4] & 0x80) != 0) && data[0] == 0x00 && data[1] == 0x14;
+        int isGip = !isXinput && data[0] == 0x20 && (raw[5] == 0 || raw[5] >= 18) &&
+                    (((raw[4] & 0x10) != 0) || vid == 0x045E || (vid == 0x3537 && pid == 0x1012));
+
+        if (isXinput || isGip)
+            ps5UpdateControllerBridgeStatus(data);
+
+        if (isXinput) {
+            snprintf(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), "Pressed: ");
+            if (data[2] & 0x01)
+                ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Dpad Up");
+            if (data[2] & 0x02)
+                ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Dpad Down");
+            if (data[2] & 0x04)
+                ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Dpad Left");
+            if (data[2] & 0x08)
+                ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Dpad Right");
+            if (data[2] & 0x10)
+                ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Start/Menu");
+            if (data[2] & 0x20)
+                ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Select/View");
+            if (data[2] & 0x40)
+                ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "L3");
+            if (data[2] & 0x80)
+                ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "R3");
+            if (data[3] & 0x01)
+                ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "L1/LB");
+            if (data[3] & 0x02)
+                ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "R1/RB");
+            if (data[3] & 0x04)
+                ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Xbox/Guide");
+            if (data[3] & 0x10)
+                ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Cross/A");
+            if (data[3] & 0x20)
+                ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Circle/B");
+            if (data[3] & 0x40)
+                ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Square/X");
+            if (data[3] & 0x80)
+                ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Triangle/Y");
+            if (data[4] > 0)
+                ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "L2/LT");
+            if (data[5] > 0)
+                ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "R2/RT");
+
+            lx = (short)((data[7] << 8) | data[6]);
+            ly = (short)((data[9] << 8) | data[8]);
+            rx = (short)((data[11] << 8) | data[10]);
+            ry = (short)((data[13] << 8) | data[12]);
+            snprintf(gPS5ControllerLogRaw, sizeof(gPS5ControllerLogRaw), "Raw(XInput): b2=%02X b3=%02X LT=%u RT=%u LX=%d LY=%d RX=%d RY=%d",
+                     data[2], data[3], data[4], data[5], lx, ly, rx, ry);
+            if (ps5GetXboxUsbDs2Report(ds2)) {
+                u16 buttons = ds2[0] | (ds2[1] << 8);
+                snprintf(gPS5ControllerLogDs2, sizeof(gPS5ControllerLogDs2), "DS2: btn=%04X LX=%u LY=%u RX=%u RY=%u L2=%u R2=%u",
+                         buttons, ds2[4], ds2[5], ds2[2], ds2[3], ds2[16], ds2[17]);
+            } else {
+                snprintf(gPS5ControllerLogDs2, sizeof(gPS5ControllerLogDs2), "DS2: data not ready");
+            }
+            if (lx < -8192 || lx > 8192 || ly < -8192 || ly > 8192)
+                ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Left Stick");
+            if (rx < -8192 || rx > 8192 || ry < -8192 || ry > 8192)
+                ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Right Stick");
+            if (first)
+                snprintf(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), "Pressed: no input found");
+            return;
+        }
+        if (!isGip) {
+            if ((raw[4] & 0x40) && ps5GetXboxUsbDs2Report(ds2)) {
+                u16 buttons = ds2[0] | (ds2[1] << 8);
+                unsigned int padData = ps5Ds2ReportToPadData(ds2);
+                u16 pressed = (u16)(~buttons);
+                snprintf(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), "Pressed: ");
+                if (pressed & PAD_UP) ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Up");
+                if (pressed & PAD_DOWN) ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Down");
+                if (pressed & PAD_LEFT) ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Left");
+                if (pressed & PAD_RIGHT) ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Right");
+                if (pressed & PAD_CROSS) ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Cross");
+                if (pressed & PAD_CIRCLE) ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Circle");
+                if (pressed & PAD_SQUARE) ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Square");
+                if (pressed & PAD_TRIANGLE) ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Triangle");
+                if (pressed & PAD_L1) ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "L1");
+                if (pressed & PAD_R1) ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "R1");
+                if (pressed & PAD_L2) ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "L2");
+                if (pressed & PAD_R2) ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "R2");
+                if (pressed & PAD_SELECT) ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Select");
+                if (pressed & PAD_START) ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "Start");
+                if (pressed & PAD_L3) ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "L3");
+                if (pressed & PAD_R3) ps5AppendPressed(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), &first, "R3");
+                if (first)
+                    snprintf(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), "Pressed: neutral (DirectInput/HID)");
+                gPS5ControllerLogBridgePadData = padData;
+                snprintf(gPS5ControllerLogBridge, sizeof(gPS5ControllerLogBridge), "Bridge(DirectInput/HID): paddata=0x%04X%s", padData & 0xFFFF, gPS5ControllerLogNavTestEnabled ? " (nav on)" : "");
+                snprintf(gPS5ControllerLogRaw, sizeof(gPS5ControllerLogRaw), "Raw(DirectInput/HID): b0-b9=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+                         data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8], data[9]);
+                snprintf(gPS5ControllerLogDs2, sizeof(gPS5ControllerLogDs2), "DS2: btn=%04X LX=%u LY=%u RX=%u RY=%u L2=%u R2=%u",
+                         buttons, ds2[4], ds2[5], ds2[2], ds2[3], ds2[16], ds2[17]);
+                return;
+            }
+            if (data[0] || data[1] || data[2] || data[3])
+                snprintf(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), "Pressed: non-input packet b0-b9=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+                         data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8], data[9]);
+            else
+                snprintf(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), "Pressed: no input found");
+            snprintf(gPS5ControllerLogRaw, sizeof(gPS5ControllerLogRaw), "Raw: packet b0-b9=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
                      data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8], data[9]);
-        else
-            snprintf(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), "Pressed: no input found");
-        snprintf(gPS5ControllerLogRaw, sizeof(gPS5ControllerLogRaw), "Raw: packet b0-b9=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
-                 data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8], data[9]);
-        snprintf(gPS5ControllerLogDs2, sizeof(gPS5ControllerLogDs2), "DS2: waiting for input packet");
-        return;
+            snprintf(gPS5ControllerLogDs2, sizeof(gPS5ControllerLogDs2), "DS2: waiting for input packet");
+            return;
+        }
     }
 
     snprintf(gPS5ControllerLogPressed, sizeof(gPS5ControllerLogPressed), "Pressed: ");
@@ -1815,22 +2452,54 @@ static void ps5UpdateControllerLiveStatus(void)
     }
 }
 
-static void ps5PollXboxNavigation(void)
+static unsigned int ps5Ds2ReportToPadData(const u8 *ds2)
+{
+    unsigned int padData = (u16)(~(ds2[0] | (ds2[1] << 8)));
+
+    if (ds2[4] < 64)
+        padData |= PAD_LEFT;
+    else if (ds2[4] > 192)
+        padData |= PAD_RIGHT;
+    if (ds2[5] < 64)
+        padData |= PAD_UP;
+    else if (ds2[5] > 192)
+        padData |= PAD_DOWN;
+
+    return padData;
+}
+
+static int gPS5XInputResetHoldFrames = 0;
+
+void ps5PollXboxNavigation(void)
 {
     u8 raw[72];
+    u8 ds2[18];
 
-    gPS5XboxNavEnabled = (gPS5TempControllerType == 3 || guiGameGetPadEmuGlobalController() == 3);
-    if (!gPS5XboxNavEnabled || gPS5ControllerLogVisible) {
-        if (!gPS5ControllerLogVisible)
-            gPS5XboxNavPadData = 0;
+    if (gPS5ControllerLogVisible) {
+        gPS5XboxNavEnabled = 0;
+        gPS5XInputResetHoldFrames = 0;
         return;
     }
 
-    if (!ps5ReadControllerRaw(raw)) {
+    if (!ps5ReadControllerRaw(raw) || !(raw[4] & 0x40)) {
+        gPS5XboxNavEnabled = 0;
         gPS5XboxNavPadData = 0;
+        gPS5XInputResetHoldFrames = 0;
         return;
     }
 
+    if (xinput_menu_reset_step(&gPS5XInputResetHoldFrames, (raw[4] & 0x80) != 0, raw + 8, raw[5] ? raw[5] : 64)) {
+        sysRebootConsole();
+        return;
+    }
+
+    if (ps5GetXboxUsbDs2Report(ds2)) {
+        gPS5XboxNavEnabled = 1;
+        gPS5XboxNavPadData = ps5Ds2ReportToPadData(ds2);
+        return;
+    }
+
+    gPS5XboxNavEnabled = 1;
     ps5UpdateControllerBridgeStatus(raw + 8);
 }
 
@@ -1902,327 +2571,140 @@ static void ps5SaveControllerLog(void)
     snprintf(gPS5ControllerLogStatus, sizeof(gPS5ControllerLogStatus), "Save failed. Check memory card.");
 }
 
-static void ps5LoadSmbGamesTask(void)
+static void ps5ApplyUdpfsSettingsTask(void)
 {
-    item_list_t *eth = ethGetObject(0);
-
-    if (eth != NULL) {
-        if (eth->enabled && !ethIsNetworkLinkUp()) {
-            ethClearGameList();
-            gNetworkStartup = ERROR_ETH_LINK_FAIL;
-            gPS5SmbLoadStatus = 2;
-            return;
-        }
-        if (eth->itemInit != NULL && (!eth->enabled || gNetworkStartup != 0))
-            eth->itemInit(eth);
-        if (!ethIsNetworkLinkUp()) {
-            ethClearGameList();
-            gNetworkStartup = ERROR_ETH_LINK_FAIL;
-            gPS5SmbLoadStatus = 2;
-            return;
-        }
-        if (eth->itemUpdate != NULL)
-            eth->itemUpdate(eth);
-    }
-
-    gPS5SmbLoadStatus = 2;
-}
-
-static void ps5QueueSmbLoad(void)
-{
-    item_list_t *eth = ethGetObject(0);
-
-    if (gPS5SmbPromptState == 2 || gPS5SmbLoadStatus == 1)
-        return;
-
-    if (eth == NULL) {
-        gPS5SmbPromptState = 1;
-        gPS5SmbDialogState = 0;
-        gPS5SmbUiLoading = 0;
-        gPS5SmbHadGamesBeforeLoad = 0;
-        return;
-    }
-
-    gPS5SmbHadGamesBeforeLoad = eth->itemGetCount != NULL ? eth->itemGetCount(eth) > 0 : 0;
-
-    if (gNetworkStartup == 0) {
-        gNetworkStartup = ERROR_ETH_SMB_CONN;
-    }
-
-    gPS5SmbPromptState = 2;
-    gPS5SmbLoadStatus = 1;
-    gPS5SmbRefreshQueued = 0;
-    gPS5SmbUiLoading = 1;
-    gPS5SmbRetryFrame = 0;
-    gPS5SmbDialogState = 0;
-    if (ioPutRequest(IO_CUSTOM_SIMPLEACTION, &ps5LoadSmbGamesTask) < 0) {
-        gPS5SmbPromptState = 1;
-        gPS5SmbLoadStatus = 0;
-        gPS5SmbRefreshQueued = 0;
-        gPS5SmbUiLoading = 0;
-        gPS5SmbHadGamesBeforeLoad = 0;
-    }
-}
-
-static int ps5SmbRefreshIsBusy(void)
-{
-    return gPS5SmbPromptState == 2 || gPS5SmbLoadStatus == 1 || gPS5SmbRefreshQueued || gPS5SmbUiLoading || ioHasPendingRequests();
-}
-
-static int ps5SmbKnownLinkDown(void)
-{
-    item_list_t *eth = ethGetObject(0);
-
-    return eth != NULL && eth->enabled && gNetworkStartup == ERROR_ETH_LINK_FAIL && !ethIsNetworkLinkUp();
-}
-
-static int ps5SmbOperationActive(void)
-{
-    return gPS5SmbPromptState == 2 || gPS5SmbLoadStatus == 1 || gPS5SmbRefreshQueued || gPS5SmbUiLoading;
-}
-
-static int ps5SmbConsumeInputWhileBusy(void)
-{
-    return 0;
-}
-
-static int ps5CanStartSmbLoad(void)
-{
-    extern int guiFrameId;
-
-    if (bdmIsDeviceLoading() || ioHasPendingRequests())
-        return 0;
-
-    if (gPS5SmbRetryFrame && guiFrameId - (int)gPS5SmbRetryFrame < 180)
-        return 0;
-
-    if (selected_item != NULL && selected_item->item != NULL && selected_item->item->current != NULL)
-        return 1;
-
-    if (gPS5SmbAutoStartFrame == 0)
-        gPS5SmbAutoStartFrame = guiFrameId;
-
-    return guiFrameId >= (int)gPS5SmbAutoStartFrame && guiFrameId - (int)gPS5SmbAutoStartFrame > 180;
-}
-
-static void ps5UpdateSmbDialog(void)
-{
-    extern int guiFrameId;
-
-    if (gPS5SmbPromptState != 2 || gPS5SmbLoadStatus == 1)
-        return;
-
-    if (gPS5SmbLoadStatus == 2 && gNetworkStartup == 0 && !gPS5SmbRefreshQueued) {
-        oplRefreshMergedGameList();
-        gPS5SmbRefreshQueued = 1;
-        return;
-    }
-
-    if (gPS5SmbRefreshQueued && ioHasPendingRequests())
-        return;
-
-    if (gPS5SmbLoadStatus == 2 && gNetworkStartup != 0) {
-        if (ioHasPendingRequests())
-            return;
-
-        if (gPS5SmbHadGamesBeforeLoad && !gPS5SmbRefreshQueued) {
-            oplRefreshMergedGameList();
-            gPS5SmbRefreshQueued = 1;
-            return;
-        }
-
-        gPS5SmbDialogState = 0;
-        int shouldRetry = 0;
-        if (gPS5SmbManualRefreshFrame != 0) {
-            shouldRetry = 0;
-            gPS5SmbManualRefreshFrame = 0;
-        }
-        gPS5SmbPromptState = shouldRetry ? 0 : 1;
-        gPS5SmbLoadStatus = 0;
-        gPS5SmbRefreshQueued = 0;
-        gPS5SmbHadGamesBeforeLoad = 0;
-        gPS5SmbUiLoading = 0;
-        gPS5SmbRetryFrame = shouldRetry ? guiFrameId : 0;
-        return;
-    }
-
-    gPS5SmbDialogState = 0;
-    gPS5SmbPromptState = 1;
-    gPS5SmbLoadStatus = 0;
-    gPS5SmbRefreshQueued = 0;
-    gPS5SmbHadGamesBeforeLoad = 0;
-    gPS5SmbUiLoading = 0;
-    gPS5SmbRetryFrame = 0;
-    gPS5SmbManualRefreshFrame = 0;
-}
-
-static void ps5CheckSmbConnectionTask(void)
-{
-    item_list_t *eth = ethGetObject(0);
-    if (eth != NULL) {
-        if (eth->itemCleanUp != NULL)
-            eth->itemCleanUp(eth, 0);
-        gNetworkStartup = ERROR_ETH_NOT_STARTED;
-        if (eth->itemInit != NULL)
-            eth->itemInit(eth);
-    }
-}
-
-static void ps5UpdateSmbCheckDialog(void)
-{
-    if (gPS5SmbCheckDialogState != 1)
-        return;
-
-    if (ioHasPendingRequests())
-        return;
-
-    if (gNetworkStartup == 0) {
-        gPS5SmbCheckDialogState = 2; // Success
-        snprintf(gPS5SmbCheckDialogMessage, sizeof(gPS5SmbCheckDialogMessage),
-                 "Connection successful!\n\nFound %d games on the SMB share.", ethGetObject(0) ? ethGetObject(0)->itemGetCount(ethGetObject(0)) : 0);
+    gPS5UdpfsUiLoading = 1;
+    if (gUDPFSStartMode != START_MODE_DISABLED) {
+        udpfsProbeAndRefresh();
+        oplEnsureUdpfsSupportRegistered(1);
     } else {
-        gPS5SmbCheckDialogState = 3; // Error
-        char errorDetail[128];
-        switch (gNetworkStartup) {
-            case ERROR_ETH_MODULE_NETIF_FAILURE:
-                strncpy(errorDetail, "Network interface failure.", sizeof(errorDetail));
-                break;
-            case ERROR_ETH_MODULE_SMBMAN_FAILURE:
-                strncpy(errorDetail, "Failed to load SMB modules.", sizeof(errorDetail));
-                break;
-            case ERROR_ETH_SMB_CONN:
-                strncpy(errorDetail, "Cannot connect to SMB server. Check IP and port.", sizeof(errorDetail));
-                break;
-            case ERROR_ETH_SMB_LOGON:
-                strncpy(errorDetail, "Logon failed. Check username and password.", sizeof(errorDetail));
-                break;
-            case ERROR_ETH_SMB_OPENSHARE:
-                strncpy(errorDetail, "Cannot open share. Check share name.", sizeof(errorDetail));
-                break;
-            case ERROR_ETH_SMB_LISTSHARES:
-                strncpy(errorDetail, "Cannot list shares on server.", sizeof(errorDetail));
-                break;
-            case ERROR_ETH_SMB_LISTGAMES:
-                strncpy(errorDetail, "Cannot list games in share.", sizeof(errorDetail));
-                break;
-            case ERROR_ETH_LINK_FAIL:
-                strncpy(errorDetail, "Ethernet link down. Check cable.", sizeof(errorDetail));
-                break;
-            case ERROR_ETH_DHCP_FAIL:
-                strncpy(errorDetail, "DHCP configuration failed.", sizeof(errorDetail));
-                break;
-            default:
-                snprintf(errorDetail, sizeof(errorDetail), "Unknown error code: %d", gNetworkStartup);
-                break;
+        udpfsClearGameList();
+        oplEnsureUdpfsSupportRegistered(0);
+    }
+    oplRefreshMergedGameList();
+    gPS5UdpfsUiLoading = 0;
+}
+
+static void ps5CheckUdpfsConnectionTask(void)
+{
+    gPS5UdpfsUiLoading = 1;
+    gPS5UdpfsCheckResult = udpfsProbeAndRefresh();
+    if (gPS5UdpfsCheckResult == 0) {
+        gPS5TempUdpfsEnabled = 1;
+        gUDPFSStartMode = START_MODE_AUTO;
+        oplEnsureUdpfsSupportRegistered(1);
+        oplRefreshMergedGameList();
+    }
+    gPS5UdpfsUiLoading = 0;
+}
+
+static void ps5UpdateUdpfsCheckDialog(void)
+{
+    unsigned char conflictMac[6];
+
+    if (gPS5UdpfsCheckDialogState != 1)
+        return;
+
+    if (gPS5UdpfsUiLoading || ioHasPendingRequests())
+        return;
+
+    if (gPS5UdpfsCheckResult == 0) {
+        item_list_t *udpfs = udpfsGetObject(0);
+        int count = (udpfs != NULL && udpfs->itemGetCount != NULL) ? udpfs->itemGetCount(udpfs) : 0;
+        unsigned char activeIp[4], serverIp[4];
+        char activeIpStr[20], serverIpStr[20];
+
+        udpfsGetActivePs2Ip(activeIp);
+        udpfsFormatIp(activeIp, activeIpStr, sizeof(activeIpStr));
+        strncpy(gPS5TempUdpfsIp, activeIpStr, sizeof(gPS5TempUdpfsIp) - 1);
+        gPS5TempUdpfsIp[sizeof(gPS5TempUdpfsIp) - 1] = '\0';
+
+        if (udpfsGetServerIp(serverIp))
+            udpfsFormatIp(serverIp, serverIpStr, sizeof(serverIpStr));
+        else
+            strncpy(serverIpStr, "Auto", sizeof(serverIpStr));
+
+        gPS5UdpfsCheckDialogState = 2; // Success
+        if (udpfsCheckIpConflict(conflictMac)) {
+            snprintf(gPS5UdpfsCheckDialogMessage, sizeof(gPS5UdpfsCheckDialogMessage),
+                     "Connected (%d games), but IP conflict detected!\nDevice %02X:%02X:%02X:%02X:%02X:%02X also uses %s.",
+                     count, conflictMac[0], conflictMac[1], conflictMac[2],
+                     conflictMac[3], conflictMac[4], conflictMac[5], activeIpStr);
+        } else {
+            snprintf(gPS5UdpfsCheckDialogMessage, sizeof(gPS5UdpfsCheckDialogMessage),
+                     "UDPFS Connected! (LAN :62966)\nPC Server: %s:62966\nPS2 IP: %s  |  Found %d games.",
+                     serverIpStr, activeIpStr, count);
         }
-        snprintf(gPS5SmbCheckDialogMessage, sizeof(gPS5SmbCheckDialogMessage),
-                 "Connection failed!\n\nDetails: %s", errorDetail);
+    } else {
+        gPS5UdpfsCheckDialogState = 3; // Error
+        if (gPS5UdpfsCheckResult == ERROR_ETH_UDPFS_CONFLICT) {
+            snprintf(gPS5UdpfsCheckDialogMessage, sizeof(gPS5UdpfsCheckDialogMessage),
+                     "Ethernet is in use by HTTP Covers.\n\nSave UDPFS = On and reboot the PS2.");
+        } else if (udpfsCheckIpConflict(conflictMac)) {
+            snprintf(gPS5UdpfsCheckDialogMessage, sizeof(gPS5UdpfsCheckDialogMessage),
+                     "IP conflict on LAN!\nAnother device (%02X:%02X:%02X:%02X:%02X:%02X) uses %s.\nPick a free PS2 IP.",
+                     conflictMac[0], conflictMac[1], conflictMac[2],
+                     conflictMac[3], conflictMac[4], conflictMac[5], gPS5TempUdpfsIp);
+        } else {
+            snprintf(gPS5UdpfsCheckDialogMessage, sizeof(gPS5UdpfsCheckDialogMessage),
+                     "No UDPFS server responded on LAN (:62966).\n\nCheck Ethernet cable and click\n'Start UDPFS Server' in PS2IsoManager.");
+        }
     }
 }
 
-static int ps5HandleSmbCheckDialogInput(void)
+static int ps5HandleUdpfsCheckDialogInput(void)
 {
-    ps5UpdateSmbCheckDialog();
-    if (gPS5SmbCheckDialogState == 0)
+    ps5UpdateUdpfsCheckDialog();
+    if (gPS5UdpfsCheckDialogState == 0)
         return 0;
 
-    if (gPS5SmbCheckDialogState == 2 || gPS5SmbCheckDialogState == 3) {
+    if (gPS5UdpfsCheckDialogState == 2 || gPS5UdpfsCheckDialogState == 3) {
         if (getKeyOn(KEY_CIRCLE)) {
             sfxPlay(SFX_CANCEL);
-            gPS5SmbCheckDialogState = 0;
+            gPS5UdpfsCheckDialogState = 0;
             oplRefreshMergedGameList();
         }
     }
     return 1;
 }
 
-static int ps5HandleSmbDialogInput(void)
+static void ps5CopyUdpfsSettingsToTemp(void)
 {
-    extern int gSelectButton;
+    unsigned char ip[4];
+    ip[0] = (unsigned char)ps2_ip[0];
+    ip[1] = (unsigned char)ps2_ip[1];
+    ip[2] = (unsigned char)ps2_ip[2];
+    ip[3] = (unsigned char)ps2_ip[3];
+    udpfsFormatIp(ip, gPS5TempUdpfsIp, sizeof(gPS5TempUdpfsIp));
 
-    ps5UpdateSmbDialog();
-    if (gPS5SmbDialogState == 0)
-        return 0;
+    strncpy(gPS5TempUdpfsPrefix, gUDPFSPrefix, sizeof(gPS5TempUdpfsPrefix) - 1);
+    gPS5TempUdpfsPrefix[sizeof(gPS5TempUdpfsPrefix) - 1] = '\0';
+    gPS5TempUdpfsEnabled = (gUDPFSStartMode != START_MODE_DISABLED) ? 1 : 0;
+}
 
-    if (gPS5SmbDialogState == 1) {
-        if (getKeyOn(KEY_LEFT) || getKeyOn(KEY_RIGHT)) {
-            sfxPlay(SFX_CURSOR);
-            gPS5SmbDialogFocus = !gPS5SmbDialogFocus;
-        }
-        if (getKeyOn(KEY_CROSS) || getKeyOn(gSelectButton)) {
-            if (gPS5SmbDialogFocus) {
-                sfxPlay(SFX_CONFIRM);
-                ps5QueueSmbLoad();
-            } else {
-                sfxPlay(SFX_CANCEL);
-                gPS5SmbPromptState = 1;
-                gPS5SmbDialogState = 0;
-            }
-        } else if (getKeyOn(KEY_CIRCLE) || getKeyOn(KEY_TRIANGLE)) {
-            sfxPlay(SFX_CANCEL);
-            gPS5SmbPromptState = 1;
-            gPS5SmbDialogState = 0;
-        }
-    } else if (gPS5SmbDialogState == 3 || gPS5SmbDialogState == 4) {
-        if (getKeyOn(KEY_CROSS) || getKeyOn(KEY_CIRCLE) || getKeyOn(KEY_TRIANGLE) || getKeyOn(gSelectButton)) {
-            sfxPlay(SFX_CONFIRM);
-            gPS5SmbDialogState = 0;
-        }
+static void ps5ApplyTempUdpfsSettings(void)
+{
+    unsigned char parsed[4];
+
+    if (udpfsParseIp(gPS5TempUdpfsIp, parsed)) {
+        ps2_ip[0] = parsed[0];
+        ps2_ip[1] = parsed[1];
+        ps2_ip[2] = parsed[2];
+        ps2_ip[3] = parsed[3];
+    } else {
+        ps2_ip[0] = UDPFS_DEFAULT_IP_0;
+        ps2_ip[1] = UDPFS_DEFAULT_IP_1;
+        ps2_ip[2] = UDPFS_DEFAULT_IP_2;
+        ps2_ip[3] = UDPFS_DEFAULT_IP_3;
+        udpfsFormatIp(NULL, gPS5TempUdpfsIp, sizeof(gPS5TempUdpfsIp));
     }
 
-    return 1;
+    gUDPFSStartMode = gPS5TempUdpfsEnabled ? START_MODE_AUTO : START_MODE_DISABLED;
+    strncpy(gUDPFSPrefix, gPS5TempUdpfsPrefix, sizeof(gUDPFSPrefix) - 1);
+    gUDPFSPrefix[sizeof(gUDPFSPrefix) - 1] = '\0';
 }
 
-static void ps5CopySmbSettingsToTemp(void)
-{
-    snprintf(gPS5TempSmbIp, sizeof(gPS5TempSmbIp), "%d.%d.%d.%d", pc_ip[0], pc_ip[1], pc_ip[2], pc_ip[3]);
-    strncpy(gPS5TempSmbName, gPCShareNBAddress, sizeof(gPS5TempSmbName) - 1);
-    gPS5TempSmbName[sizeof(gPS5TempSmbName) - 1] = '\0';
-    strncpy(gPS5TempSmbShare, gPCShareName, sizeof(gPS5TempSmbShare) - 1);
-    gPS5TempSmbShare[sizeof(gPS5TempSmbShare) - 1] = '\0';
-    strncpy(gPS5TempSmbUser, gPCUserName, sizeof(gPS5TempSmbUser) - 1);
-    gPS5TempSmbUser[sizeof(gPS5TempSmbUser) - 1] = '\0';
-    strncpy(gPS5TempSmbPassword, gPCPassword, sizeof(gPS5TempSmbPassword) - 1);
-    gPS5TempSmbPassword[sizeof(gPS5TempSmbPassword) - 1] = '\0';
-    strncpy(gPS5TempSmbPrefix, gETHPrefix, sizeof(gPS5TempSmbPrefix) - 1);
-    gPS5TempSmbPrefix[sizeof(gPS5TempSmbPrefix) - 1] = '\0';
-    gPS5TempEthEnabled = gETHStartMode != START_MODE_DISABLED;
-    gPS5TempSmbAddressType = gPCShareAddressIsNetBIOS ? 1 : 0;
-    gPS5TempSmbDhcp = ps2_ip_use_dhcp ? 1 : 0;
-    gPS5TempSmbPort = gPCPort > 0 ? gPCPort : 445;
-    gPS5TempSmbCache = smbCacheSize;
-}
-
-static void ps5ApplyTempSmbSettings(void)
-{
-    int ip0 = 0, ip1 = 0, ip2 = 0, ip3 = 0;
-
-    if (sscanf(gPS5TempSmbIp, "%d.%d.%d.%d", &ip0, &ip1, &ip2, &ip3) == 4) {
-        pc_ip[0] = ip0;
-        pc_ip[1] = ip1;
-        pc_ip[2] = ip2;
-        pc_ip[3] = ip3;
-    }
-
-    gETHStartMode = gPS5TempEthEnabled ? START_MODE_AUTO : START_MODE_DISABLED;
-    gPCShareAddressIsNetBIOS = gPS5TempSmbAddressType ? 1 : 0;
-    ps2_ip_use_dhcp = gPS5TempSmbDhcp ? 1 : 0;
-    gPCPort = gPS5TempSmbPort > 0 ? gPS5TempSmbPort : 445;
-    smbCacheSize = gPS5TempSmbCache;
-
-    strncpy(gPCShareNBAddress, gPS5TempSmbName, sizeof(gPCShareNBAddress) - 1);
-    gPCShareNBAddress[sizeof(gPCShareNBAddress) - 1] = '\0';
-    strncpy(gPCShareName, gPS5TempSmbShare, sizeof(gPCShareName) - 1);
-    gPCShareName[sizeof(gPCShareName) - 1] = '\0';
-    strncpy(gPCUserName, gPS5TempSmbUser, sizeof(gPCUserName) - 1);
-    gPCUserName[sizeof(gPCUserName) - 1] = '\0';
-    strncpy(gPCPassword, gPS5TempSmbPassword, sizeof(gPCPassword) - 1);
-    gPCPassword[sizeof(gPCPassword) - 1] = '\0';
-    strncpy(gETHPrefix, gPS5TempSmbPrefix, sizeof(gETHPrefix) - 1);
-    gETHPrefix[sizeof(gETHPrefix) - 1] = '\0';
-}
-
-static void ps5EditSmbText(char *value, int maxLen, int hideText, const char *title)
+static void ps5EditUdpfsText(char *value, int maxLen, int hideText, const char *title)
 {
     char tmp[CONFIG_KEY_VALUE_LEN];
 
@@ -2234,32 +2716,128 @@ static void ps5EditSmbText(char *value, int maxLen, int hideText, const char *ti
     }
 }
 
-static void ps5EditSmbInt(int *value, int min, int max, const char *title)
+static void ps5StartUdpfsConnectionCheck(void)
 {
-    char tmp[16];
-    int parsed;
-
-    snprintf(tmp, sizeof(tmp), "%d", *value);
-    if (diaShowKeyb(tmp, sizeof(tmp), 0, title)) {
-        parsed = atoi(tmp);
-        if (parsed < min)
-            parsed = min;
-        else if (parsed > max)
-            parsed = max;
-        *value = parsed;
-    }
-}
-
-static void ps5StartSmbConnectionCheck(void)
-{
-    if (gPS5SmbCheckDialogState == 1)
+    if (gPS5UdpfsCheckDialogState == 1)
         return;
 
-    ps5ApplyTempSmbSettings();
-    gPS5SmbCheckDialogState = 1;
-    strncpy(gPS5SmbCheckDialogMessage, "Connecting to SMB server...", sizeof(gPS5SmbCheckDialogMessage));
-    gPS5SmbCheckDialogMessage[sizeof(gPS5SmbCheckDialogMessage) - 1] = '\0';
-    ioPutRequest(IO_CUSTOM_SIMPLEACTION, &ps5CheckSmbConnectionTask);
+    ps5ApplyTempUdpfsSettings();
+    gPS5UdpfsCheckDialogState = 1;
+    gPS5UdpfsCheckResult = ERROR_UDPFS_CONN;
+    snprintf(gPS5UdpfsCheckDialogMessage, sizeof(gPS5UdpfsCheckDialogMessage),
+             "Scanning LAN for UDPFS server (:62966)...\nPS2 IP: %s (auto-subnet enabled)", gPS5TempUdpfsIp);
+    ioPutRequest(IO_CUSTOM_SIMPLEACTION, &ps5CheckUdpfsConnectionTask);
+}
+
+static void ps5BtManagerRefresh(int force)
+{
+#ifdef PADEMU
+    extern int guiFrameId;
+    u8 dg_mac[6];
+    hci_information_t info;
+    bt_scan_results_t res;
+    u8 p_addr[6], p_key[16];
+    int i;
+
+    if (!force && gPS5BtLastPollFrame != 0 && (guiFrameId - (int)gPS5BtLastPollFrame) < 15)
+        return;
+    gPS5BtLastPollFrame = guiFrameId;
+
+    if ((ds34bt_get_status(0) & DS34BT_STATE_USB_CONFIGURED) && ds34bt_get_bdaddr(dg_mac)) {
+        if (ds34bt_get_version(&info)) {
+            snprintf(gPS5BtManagerDongle, sizeof(gPS5BtManagerDongle),
+                     "Dongle: %02X:%02X:%02X:%02X:%02X:%02X  VID:%04X PID:%04X (BT %s)",
+                     dg_mac[5], dg_mac[4], dg_mac[3], dg_mac[2], dg_mac[1], dg_mac[0],
+                     info.vid, info.pid, info.hci_ver >= 4 ? "SSP OK" : "Classic");
+        } else {
+            snprintf(gPS5BtManagerDongle, sizeof(gPS5BtManagerDongle),
+                     "Dongle: %02X:%02X:%02X:%02X:%02X:%02X (Ready)",
+                     dg_mac[5], dg_mac[4], dg_mac[3], dg_mac[2], dg_mac[1], dg_mac[0]);
+        }
+    } else {
+        snprintf(gPS5BtManagerDongle, sizeof(gPS5BtManagerDongle), "Dongle: Not detected (plug USB Bluetooth dongle)");
+    }
+
+    if (ds34bt_get_paired_key(p_addr, p_key)) {
+        if (!gBtPairedValid || memcmp(gBtPairedAddr, p_addr, 6) != 0 || memcmp(gBtPairedKey, p_key, 16) != 0) {
+            gBtPairedValid = 1;
+            memcpy(gBtPairedAddr, p_addr, 6);
+            memcpy(gBtPairedKey, p_key, 16);
+            saveConfigQuiet(CONFIG_OPL);
+            snprintf(gPS5BtManagerStatus, sizeof(gPS5BtManagerStatus),
+                     "Paired & saved %02X:%02X:%02X:%02X:%02X:%02X!",
+                     p_addr[5], p_addr[4], p_addr[3], p_addr[2], p_addr[1], p_addr[0]);
+        }
+    }
+
+    if (gBtPairedValid) {
+        snprintf(gPS5BtManagerPaired, sizeof(gPS5BtManagerPaired),
+                 "Saved BT Pad: %02X:%02X:%02X:%02X:%02X:%02X%s",
+                 gBtPairedAddr[5], gBtPairedAddr[4], gBtPairedAddr[3],
+                 gBtPairedAddr[2], gBtPairedAddr[1], gBtPairedAddr[0],
+                 (ds34bt_get_status(0) & DS34BT_STATE_RUNNING) ? " (Connected)" : "");
+    } else if (ds34bt_get_status(0) & DS34BT_STATE_RUNNING) {
+        snprintf(gPS5BtManagerPaired, sizeof(gPS5BtManagerPaired), "Saved BT Pad: Connected (DS3/DS4)");
+    } else {
+        snprintf(gPS5BtManagerPaired, sizeof(gPS5BtManagerPaired), "Saved BT Pad: None");
+    }
+
+    memset(&res, 0, sizeof(res));
+    if (ds34bt_get_scan_results(&res)) {
+        gPS5BtScanScanning = res.scanning ? 1 : 0;
+        gPS5BtScanCount = res.count > DS34BT_MAX_SCAN_RESULTS ? DS34BT_MAX_SCAN_RESULTS : res.count;
+        for (i = 0; i < gPS5BtScanCount; i++) {
+            const char *nm = res.entries[i].name[0] ? res.entries[i].name : "Bluetooth Device";
+            memcpy(gPS5BtScanAddrs[i], res.entries[i].bdaddr, 6);
+            snprintf(gPS5BtScanLabels[i], sizeof(gPS5BtScanLabels[i]),
+                     "%s  [%02X:%02X:%02X:%02X:%02X:%02X]",
+                     nm,
+                     res.entries[i].bdaddr[5], res.entries[i].bdaddr[4], res.entries[i].bdaddr[3],
+                     res.entries[i].bdaddr[2], res.entries[i].bdaddr[1], res.entries[i].bdaddr[0]);
+        }
+        if (gPS5BtManagerSel >= 3 + gPS5BtScanCount)
+            gPS5BtManagerSel = 2 + gPS5BtScanCount;
+    }
+#else
+    (void)force;
+#endif
+}
+
+static int ps5LoadGlobalGameGSM(void)
+{
+    int enable = 0;
+    int vmode = 0;
+
+    guiGameGetGSMGlobal(&enable, &vmode, NULL);
+    return enable ? vmode : PS5_GSM_SEL_OFF;
+}
+
+static int ps5TryApplyVideoMode(int targetVMode)
+{
+    extern int gPS5TempVMode;
+    extern int gVMode;
+    extern int guiConfirmVideoMode(void);
+
+    if (gVMode == targetVMode)
+        return 1;
+
+    if (!guiConfirmVideoModeChange())
+        return 0;
+
+    int oldMode = gVMode;
+    int themeID = thmGetGuiValue();
+
+    gVMode = targetVMode;
+    applyConfig(themeID, -1, 1);
+
+    if (guiConfirmVideoMode() == 0) {
+        gVMode = oldMode;
+        gPS5TempVMode = oldMode;
+        applyConfig(themeID, -1, 1);
+        return 0;
+    }
+
+    return 1;
 }
 
 static void ps5SaveSettings(void)
@@ -2276,32 +2854,36 @@ static void ps5SaveSettings(void)
     extern int gSelectButton;
 
     if (gVMode != gPS5TempVMode) {
-        if (!guiConfirmVideoModeChange())
+        if (!ps5TryApplyVideoMode(gPS5TempVMode))
             return;
-
-        int oldMode = gVMode;
-        gVMode = gPS5TempVMode;
-        applyConfig(-1, -1, 0);
-
-        extern int guiConfirmVideoMode(void);
-        if (guiConfirmVideoMode() == 0) {
-            gVMode = oldMode;
-            gPS5TempVMode = oldMode;
-            applyConfig(-1, -1, 0);
-            return;
-        }
     }
 
+    if (gPS5TempGameGSM >= 0 && gPS5TempGameGSM < 29)
+        guiGameSetGSMGlobal(1, gPS5TempGameGSM, -1);
+    else
+        guiGameSetGSMGlobal(0, 0, -1);
+
+    gPS5UiSkin = gPS5TempUiSkin;
     gPS5UISound = gPS5TempUISound;
     gPS5ShowCoverImages = gPS5TempShowCoverImages;
     gPS5ShowGamesLogo = gPS5TempShowGamesLogo;
     gPS5SortMode = gPS5TempSortMode;
     gSelectButton = gPS5TempSelectButton;
 #ifdef PADEMU
+    guiGameSetPadEmuGlobalPortMode(gPS5TempPortMode);
     guiGameSetPadEmuGlobalController(gPS5TempControllerType);
+    if (gPS5TempRemapPreset != PAD_REMAP_PRESET_CUSTOM) {
+        uint32_t rlo, rhi;
+        padRemapGetPresetMasks(gPS5TempRemapPreset, &rlo, &rhi);
+        gPS5TempRemapLo = rlo;
+        gPS5TempRemapHi = rhi;
+    }
+    guiGameSetPadRemapGlobal(gPS5TempRemapPreset, gPS5TempRemapLo, gPS5TempRemapHi);
 #endif
-    ps5ApplyTempSmbSettings();
+    ps5ApplyTempUdpfsSettings();
 
+    gPS5SavedUiSkin = gPS5UiSkin;
+    gPS5SavedGameGSM = gPS5TempGameGSM;
     gPS5SavedUISound = gPS5UISound;
     gPS5SavedShowCoverImages = gPS5ShowCoverImages;
     gPS5SavedShowGamesLogo = gPS5ShowGamesLogo;
@@ -2309,18 +2891,16 @@ static void ps5SaveSettings(void)
     gPS5SavedSelectButton = gSelectButton;
 #ifdef PADEMU
     gPS5SavedControllerType = gPS5TempControllerType;
+    gPS5SavedPortMode = gPS5TempPortMode;
+    gPS5SavedRemapPreset = gPS5TempRemapPreset;
+    gPS5SavedRemapLo = gPS5TempRemapLo;
+    gPS5SavedRemapHi = gPS5TempRemapHi;
 #endif
     gPS5SavedVMode = gVMode;
 
     gPS5SaveBusyFrame = guiFrameId;
     saveConfigQuiet(CONFIG_OPL | CONFIG_NETWORK | CONFIG_GAME);
-    gPS5SmbPromptState = 1;
-    gPS5SmbLoadStatus = 0;
-    gPS5SmbRefreshQueued = 0;
-    gPS5SmbHadGamesBeforeLoad = 0;
-    gPS5SmbUiLoading = 0;
-    gPS5SmbRetryFrame = 0;
-    gPS5SmbManualRefreshFrame = 0;
+    ioPutRequest(IO_CUSTOM_SIMPLEACTION, &ps5ApplyUdpfsSettingsTask);
     gPS5SaveNotifyFrame = guiFrameId;
 }
 
@@ -2342,6 +2922,10 @@ void menuHandleInputMenu()
         if (gPS5SavedVMode == -1) {
             gPS5SavedVMode = gVMode;
             gPS5TempVMode = gVMode;
+            gPS5SavedUiSkin = gPS5UiSkin;
+            gPS5TempUiSkin = gPS5UiSkin;
+            gPS5SavedGameGSM = ps5LoadGlobalGameGSM();
+            gPS5TempGameGSM = gPS5SavedGameGSM;
             gPS5SavedSelectButton = gSelectButton;
             gPS5TempSelectButton = gSelectButton;
             gPS5SavedUISound = gPS5UISound;
@@ -2355,11 +2939,161 @@ void menuHandleInputMenu()
 #ifdef PADEMU
             gPS5SavedControllerType = guiGameGetPadEmuGlobalController();
             gPS5TempControllerType = gPS5SavedControllerType;
+            gPS5SavedPortMode = guiGameGetPadEmuGlobalPortMode();
+            gPS5TempPortMode = gPS5SavedPortMode;
+            gPS5SavedRemapPreset = guiGameGetPadRemapGlobal(&gPS5SavedRemapLo, &gPS5SavedRemapHi);
+            gPS5TempRemapPreset = gPS5SavedRemapPreset;
+            gPS5TempRemapLo = gPS5SavedRemapLo;
+            gPS5TempRemapHi = gPS5SavedRemapHi;
 #endif
-            ps5CopySmbSettingsToTemp();
+            ps5CopyUdpfsSettingsToTemp();
+            ps5FmcbProbe();
         }
-        if (gPS5SubSel > 8)
-            gPS5SubSel = 8;
+        if (gPS5SubSel >= PS5_SET_COUNT)
+            gPS5SubSel = PS5_SET_COUNT - 1;
+
+        if (gPS5FmcbOverlayVisible) {
+            int maxSel = gPS5FmcbHasBackup ? 2 : 1;
+
+            if (gPS5FmcbOverlaySel > maxSel)
+                gPS5FmcbOverlaySel = maxSel;
+
+            if (getKeyOn(KEY_CIRCLE)) {
+                sfxPlay(SFX_CANCEL);
+                gPS5FmcbOverlayVisible = 0;
+                p5TransitionTrigger(P5_SCR_FMCB, P5_SCR_SETTINGS, -1);
+                return;
+            }
+            if (getKey(KEY_UP)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5FmcbOverlaySel = (gPS5FmcbOverlaySel > 0) ? (gPS5FmcbOverlaySel - 1) : maxSel;
+                return;
+            }
+            if (getKey(KEY_DOWN)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5FmcbOverlaySel = (gPS5FmcbOverlaySel < maxSel) ? (gPS5FmcbOverlaySel + 1) : 0;
+                return;
+            }
+            if (getKeyOn(KEY_CROSS) || getKeyOn(gSelectButton)) {
+                sfxPlay(SFX_CONFIRM);
+                if (gPS5FmcbOverlaySel == 0)
+                    ps5FmcbApply(1);
+                else if (gPS5FmcbOverlaySel == 1)
+                    ps5FmcbApply(0);
+                else if (gPS5FmcbOverlaySel == 2)
+                    ps5FmcbApply(2);
+                return;
+            }
+            return;
+        }
+
+        if (gPS5BtManagerVisible) {
+            int totalRows = 3 + gPS5BtScanCount;
+            ps5BtManagerRefresh(0);
+
+            if (getKeyOn(KEY_CIRCLE)) {
+                sfxPlay(SFX_CANCEL);
+                gPS5BtManagerVisible = 0;
+                p5TransitionTrigger(P5_SCR_BT, P5_SCR_SETTINGS, -1);
+                return;
+            }
+            if (getKey(KEY_UP)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5BtManagerSel = (gPS5BtManagerSel > 0) ? (gPS5BtManagerSel - 1) : (totalRows - 1);
+                return;
+            }
+            if (getKey(KEY_DOWN)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5BtManagerSel = (gPS5BtManagerSel + 1) % totalRows;
+                return;
+            }
+            if (getKeyOn(KEY_CROSS) || getKeyOn(gSelectButton)) {
+                sfxPlay(SFX_CONFIRM);
+#ifdef PADEMU
+                if (gPS5BtManagerSel == 0) {
+                    if (ds34bt_start_scan()) {
+                        gPS5BtScanScanning = 1;
+                        gPS5BtScanCount = 0;
+                        snprintf(gPS5BtManagerStatus, sizeof(gPS5BtManagerStatus), "Scanning (~8s)... Put controller in pairing mode.");
+                    } else {
+                        snprintf(gPS5BtManagerStatus, sizeof(gPS5BtManagerStatus), "Scan failed: plug a USB Bluetooth dongle first.");
+                    }
+                    ps5BtManagerRefresh(1);
+                } else if (gPS5BtManagerSel == 1) {
+                    u8 dg_mac[6];
+                    if ((ds34bt_get_status(0) & DS34BT_STATE_USB_CONFIGURED) && ds34bt_get_bdaddr(dg_mac)) {
+                        if (ds34usb_get_status(0) & DS34USB_STATE_RUNNING) {
+                            if (ds34usb_set_bdaddr(0, dg_mac))
+                                snprintf(gPS5BtManagerStatus, sizeof(gPS5BtManagerStatus), "DS3/DS4 paired! Unplug USB cable & press PS button.");
+                            else
+                                snprintf(gPS5BtManagerStatus, sizeof(gPS5BtManagerStatus), "Failed writing MAC to USB controller.");
+                        } else {
+                            snprintf(gPS5BtManagerStatus, sizeof(gPS5BtManagerStatus), "Plug DS3/DS4 into USB port first to pair.");
+                        }
+                    } else {
+                        snprintf(gPS5BtManagerStatus, sizeof(gPS5BtManagerStatus), "No USB Bluetooth dongle detected.");
+                    }
+                } else if (gPS5BtManagerSel == 2) {
+                    gBtPairedValid = 0;
+                    memset(gBtPairedAddr, 0, sizeof(gBtPairedAddr));
+                    memset(gBtPairedKey, 0, sizeof(gBtPairedKey));
+                    ds34bt_set_paired_key(0, NULL, NULL);
+                    saveConfigQuiet(CONFIG_OPL);
+                    snprintf(gPS5BtManagerStatus, sizeof(gPS5BtManagerStatus), "Cleared saved Bluetooth pairing.");
+                    ps5BtManagerRefresh(1);
+                } else if (gPS5BtManagerSel >= 3 && (gPS5BtManagerSel - 3) < gPS5BtScanCount) {
+                    int idx = gPS5BtManagerSel - 3;
+                    if (ds34bt_connect_addr(gPS5BtScanAddrs[idx])) {
+                        snprintf(gPS5BtManagerStatus, sizeof(gPS5BtManagerStatus), "Connecting & pairing via SSP... wait a moment.");
+                    } else {
+                        snprintf(gPS5BtManagerStatus, sizeof(gPS5BtManagerStatus), "Connect failed: check dongle & controller.");
+                    }
+                }
+#endif
+                return;
+            }
+            return;
+        }
+
+        if (gPS5RemapOverlayVisible) {
+            if (getKeyOn(KEY_CIRCLE)) {
+                sfxPlay(SFX_CANCEL);
+                gPS5RemapOverlayVisible = 0;
+                p5TransitionTrigger(P5_SCR_REMAP, P5_SCR_SETTINGS, -1);
+                return;
+            }
+            if (getKeyOn(KEY_TRIANGLE)) {
+                sfxPlay(SFX_CONFIRM);
+                gPS5TempRemapLo = PAD_REMAP_IDENTITY_LO;
+                gPS5TempRemapHi = PAD_REMAP_IDENTITY_HI;
+                gPS5TempRemapPreset = PAD_REMAP_PRESET_DEFAULT;
+                return;
+            }
+            if (getKey(KEY_UP)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5RemapOverlaySel = (gPS5RemapOverlaySel > 0) ? (gPS5RemapOverlaySel - 1) : 15;
+                return;
+            }
+            if (getKey(KEY_DOWN)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5RemapOverlaySel = (gPS5RemapOverlaySel < 15) ? (gPS5RemapOverlaySel + 1) : 0;
+                return;
+            }
+            if (getKeyOn(KEY_LEFT) || getKeyOn(KEY_RIGHT)) {
+                uint32_t rlo = (uint32_t)gPS5TempRemapLo;
+                uint32_t rhi = (uint32_t)gPS5TempRemapHi;
+                int cur = (int)padRemapGetTarget(rlo, rhi, gPS5RemapOverlaySel);
+                int dir = getKeyOn(KEY_RIGHT) ? 1 : -1;
+                sfxPlay(SFX_CURSOR);
+                cur = (cur + dir + 16) % 16;
+                padRemapSetTarget(&rlo, &rhi, gPS5RemapOverlaySel, cur);
+                gPS5TempRemapLo = (unsigned int)rlo;
+                gPS5TempRemapHi = (unsigned int)rhi;
+                gPS5TempRemapPreset = PAD_REMAP_PRESET_CUSTOM;
+                return;
+            }
+            return;
+        }
 
         if (gPS5ControllerLogVisible) {
             ps5UpdateControllerLiveStatus();
@@ -2369,6 +3103,7 @@ void menuHandleInputMenu()
                 gPS5ControllerLogVisible = 0;
                 gPS5ControllerLogNavTestEnabled = 0;
                 gPS5ControllerLogBridgePadData = 0;
+                p5TransitionTrigger(P5_SCR_CTRL_LOG, P5_SCR_SETTINGS, -1);
                 return;
             }
             if (getKeyOn(KEY_TRIANGLE)) {
@@ -2402,14 +3137,9 @@ void menuHandleInputMenu()
             return;
         }
 
-        if (ps5HandleSmbDialogInput()) {
+        if (ps5HandleUdpfsCheckDialogInput()) {
             return;
         }
-        if (ps5HandleSmbCheckDialogInput()) {
-            return;
-        }
-        if (ps5SmbConsumeInputWhileBusy())
-            return;
 
         if (gPS5CoverDownloadStatus == PS5_COVER_DOWNLOAD_PROMPT) {
             if (getKeyOn(KEY_UP) || getKeyOn(KEY_DOWN)) {
@@ -2452,12 +3182,13 @@ void menuHandleInputMenu()
                 if (getKeyOn(KEY_CIRCLE)) {
                     sfxPlay(SFX_CANCEL);
                     gPS5SettingsPage = 0;
+                    p5TransitionTrigger(P5_SCR_UDPFS, P5_SCR_SETTINGS, -1);
                     return;
                 }
 
                 if (getKeyOn(KEY_TRIANGLE)) {
                     sfxPlay(SFX_CONFIRM);
-                    ps5StartSmbConnectionCheck();
+                    ps5StartUdpfsConnectionCheck();
                     return;
                 }
 
@@ -2469,62 +3200,30 @@ void menuHandleInputMenu()
 
                 if (getKey(KEY_UP)) {
                     sfxPlay(SFX_CURSOR);
-                    gPS5SmbSettingsSel = gPS5SmbSettingsSel > 0 ? gPS5SmbSettingsSel - 1 : PS5_SMB_SETTINGS_COUNT - 1;
+                    gPS5UdpfsSettingsSel = gPS5UdpfsSettingsSel > 0 ? gPS5UdpfsSettingsSel - 1 : PS5_UDPFS_SETTINGS_COUNT - 1;
                 } else if (getKey(KEY_DOWN)) {
                     sfxPlay(SFX_CURSOR);
-                    gPS5SmbSettingsSel = gPS5SmbSettingsSel < PS5_SMB_SETTINGS_COUNT - 1 ? gPS5SmbSettingsSel + 1 : 0;
+                    gPS5UdpfsSettingsSel = gPS5UdpfsSettingsSel < PS5_UDPFS_SETTINGS_COUNT - 1 ? gPS5UdpfsSettingsSel + 1 : 0;
                 }
 
                 if (getKeyOn(KEY_LEFT) || getKeyOn(KEY_RIGHT)) {
-                    sfxPlay(SFX_CURSOR);
-                    switch (gPS5SmbSettingsSel) {
-                        case 0:
-                            gPS5TempEthEnabled = !gPS5TempEthEnabled;
-                            break;
-                        case 5:
-                            gPS5TempSmbAddressType = !gPS5TempSmbAddressType;
-                            break;
-                        case 7:
-                            gPS5TempSmbDhcp = !gPS5TempSmbDhcp;
-                            break;
+                    if (gPS5UdpfsSettingsSel == 0) {
+                        sfxPlay(SFX_CURSOR);
+                        gPS5TempUdpfsEnabled = !gPS5TempUdpfsEnabled;
                     }
                 }
 
                 if (getKeyOn(KEY_CROSS) || getKeyOn(gSelectButton)) {
                     sfxPlay(SFX_CONFIRM);
-                    switch (gPS5SmbSettingsSel) {
+                    switch (gPS5UdpfsSettingsSel) {
                         case 0:
-                            gPS5TempEthEnabled = !gPS5TempEthEnabled;
+                            gPS5TempUdpfsEnabled = !gPS5TempUdpfsEnabled;
                             break;
                         case 1:
-                            diaShowIpEditor(gPS5TempSmbIp, sizeof(gPS5TempSmbIp));
+                            diaShowIpEditor(gPS5TempUdpfsIp, sizeof(gPS5TempUdpfsIp));
                             break;
                         case 2:
-                            ps5EditSmbText(gPS5TempSmbShare, sizeof(gPS5TempSmbShare), 0, "SMB Share");
-                            break;
-                        case 3:
-                            ps5EditSmbText(gPS5TempSmbUser, sizeof(gPS5TempSmbUser), 0, "SMB Username");
-                            break;
-                        case 4:
-                            ps5EditSmbText(gPS5TempSmbPassword, sizeof(gPS5TempSmbPassword), 1, "SMB Password");
-                            break;
-                        case 5:
-                            gPS5TempSmbAddressType = !gPS5TempSmbAddressType;
-                            break;
-                        case 6:
-                            ps5EditSmbText(gPS5TempSmbName, sizeof(gPS5TempSmbName), 0, "SMB Server Name");
-                            break;
-                        case 7:
-                            gPS5TempSmbDhcp = !gPS5TempSmbDhcp;
-                            break;
-                        case 8:
-                            ps5EditSmbInt(&gPS5TempSmbPort, 0, 65353, "SMB Port");
-                            break;
-                        case 9:
-                            ps5EditSmbText(gPS5TempSmbPrefix, sizeof(gPS5TempSmbPrefix), 0, "SMB Prefix");
-                            break;
-                        case 10:
-                            ps5EditSmbInt(&gPS5TempSmbCache, 0, 32, "SMB Cache");
+                            ps5EditUdpfsText(gPS5TempUdpfsPrefix, sizeof(gPS5TempUdpfsPrefix), 0, "UDPFS Folder Prefix");
                             break;
                     }
                 }
@@ -2541,14 +3240,17 @@ void menuHandleInputMenu()
             }
             if (gVMode != gPS5SavedVMode) {
                 gVMode = gPS5SavedVMode;
-                applyConfig(-1, -1, 0);
+                applyConfig(thmGetGuiValue(), -1, 1);
             }
+            gPS5UiSkin = gPS5SavedUiSkin;
+            gPS5TempUiSkin = gPS5SavedUiSkin;
             gPS5UISound = gPS5SavedUISound;
             gPS5ShowCoverImages = gPS5SavedShowCoverImages;
             gPS5ShowGamesLogo = gPS5SavedShowGamesLogo;
             gPS5SortMode = gPS5SavedSortMode;
             gSelectButton = gPS5SavedSelectButton;
             gPS5TempVMode = gPS5SavedVMode;
+            gPS5TempGameGSM = gPS5SavedGameGSM;
             gPS5TempSelectButton = gPS5SavedSelectButton;
             gPS5TempUISound = gPS5SavedUISound;
             gPS5TempShowCoverImages = gPS5SavedShowCoverImages;
@@ -2556,12 +3258,18 @@ void menuHandleInputMenu()
             gPS5TempSortMode = gPS5SavedSortMode;
 #ifdef PADEMU
             gPS5TempControllerType = gPS5SavedControllerType;
+            gPS5TempPortMode = gPS5SavedPortMode;
+            gPS5TempRemapPreset = gPS5SavedRemapPreset;
+            gPS5TempRemapLo = gPS5SavedRemapLo;
+            gPS5TempRemapHi = gPS5SavedRemapHi;
+            gPS5RemapOverlayVisible = 0;
 #endif
             {
                 extern int gPS5SettingsPage;
                 gPS5SettingsPage = 0;
             }
             gPS5ActiveTab = 0;
+            p5TransitionTrigger(P5_SCR_SETTINGS, P5_SCR_GAMES, -1);
             return;
         }
 
@@ -2571,38 +3279,37 @@ void menuHandleInputMenu()
             return;
         }
 
-        if (gPS5SubSel == 0) { // Focus is on Resolution selection line
+        if (gPS5SubSel == PS5_SET_UI_SKIN) { // Focus is on UI Skin (Classic PS5 vs Persona 5)
+            if (getKeyOn(KEY_LEFT) || getKeyOn(KEY_RIGHT) || getKeyOn(KEY_CROSS) || getKeyOn(gSelectButton)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5TempUiSkin = (gPS5TempUiSkin + 1) % PS5_SKIN_COUNT;
+                gPS5UiSkin = gPS5TempUiSkin;
+                if (gPS5UiSkin == PS5_SKIN_PERSONA5)
+                    p5TransitionTrigger(P5_SCR_SKIN_SWAP, P5_SCR_SETTINGS, 1);
+                else
+                    p5TransitionReset();
+            }
+            if (getKey(KEY_UP)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5SubSel = PS5_SET_CARD_COVERS;
+            }
+            if (getKey(KEY_DOWN)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5SubSel = PS5_SET_MENU_RES;
+            }
+        } else if (gPS5SubSel == PS5_SET_MENU_RES) { // Focus is on Menu Resolution selection line
             if (getKeyOn(KEY_LEFT)) {
                 sfxPlay(SFX_CURSOR);
-                if (gPS5TempVMode == 0) gPS5TempVMode = 11;
-                else if (gPS5TempVMode == 11) gPS5TempVMode = 10;
-                else if (gPS5TempVMode == 10) gPS5TempVMode = 3;
-                else gPS5TempVMode = 0;
+                gPS5TempVMode = ps5MenuVModeStep(gPS5TempVMode, -1);
             }
             if (getKeyOn(KEY_RIGHT)) {
                 sfxPlay(SFX_CURSOR);
-                if (gPS5TempVMode == 0) gPS5TempVMode = 3;
-                else if (gPS5TempVMode == 3) gPS5TempVMode = 10;
-                else if (gPS5TempVMode == 10) gPS5TempVMode = 11;
-                else gPS5TempVMode = 0;
+                gPS5TempVMode = ps5MenuVModeStep(gPS5TempVMode, 1);
             }
             if (getKeyOn(KEY_CROSS) || getKeyOn(gSelectButton)) {
                 sfxPlay(SFX_CONFIRM);
                 if (gVMode != gPS5TempVMode) {
-                    if (!guiConfirmVideoModeChange())
-                        return;
-
-                    int oldMode = gVMode;
-                    gVMode = gPS5TempVMode;
-                    applyConfig(-1, -1, 0); // Apply explicitly when CROSS is pressed!
-                    
-                    extern int guiConfirmVideoMode(void);
-                    if (guiConfirmVideoMode() == 0) {
-                        // Revert back on cancel/timeout
-                        gVMode = oldMode;
-                        gPS5TempVMode = oldMode;
-                        applyConfig(-1, -1, 0);
-                    } else {
+                    if (ps5TryApplyVideoMode(gPS5TempVMode)) {
                         // User confirmed, save!
                         extern int gPS5SavedVMode;
                         gPS5SavedVMode = gVMode;
@@ -2612,39 +3319,56 @@ void menuHandleInputMenu()
             }
             if (getKey(KEY_UP)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 7; // Move up to Game Covers at the top
+                gPS5SubSel = PS5_SET_UI_SKIN;
             }
             if (getKey(KEY_DOWN)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 1; // Move down to Select Button
+                gPS5SubSel = PS5_SET_GAME_RES; // Move down to Game Resolution
             }
-        } else if (gPS5SubSel == 1) { // Focus is on Select Button
+        } else if (gPS5SubSel == PS5_SET_GAME_RES) { // Focus is on Global Game Resolution (GSM)
+            if (getKeyOn(KEY_LEFT)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5TempGameGSM = ps5GameGSMStep(gPS5TempGameGSM, -1, 0);
+            }
+            if (getKeyOn(KEY_RIGHT)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5TempGameGSM = ps5GameGSMStep(gPS5TempGameGSM, 1, 0);
+            }
+            if (getKey(KEY_UP)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5SubSel = PS5_SET_MENU_RES;
+            }
+            if (getKey(KEY_DOWN)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5SubSel = PS5_SET_SELECT_BTN;
+            }
+        } else if (gPS5SubSel == PS5_SET_SELECT_BTN) { // Focus is on Select Button
             if (getKeyOn(KEY_LEFT) || getKeyOn(KEY_RIGHT)) {
                 sfxPlay(SFX_CURSOR);
                 gPS5TempSelectButton = gPS5TempSelectButton == KEY_CIRCLE ? KEY_CROSS : KEY_CIRCLE;
             }
             if (getKey(KEY_UP)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 0;
+                gPS5SubSel = PS5_SET_GAME_RES;
             }
             if (getKey(KEY_DOWN)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 2;
+                gPS5SubSel = PS5_SET_UI_SOUND;
             }
-        } else if (gPS5SubSel == 2) { // Focus is on UI Sound
+        } else if (gPS5SubSel == PS5_SET_UI_SOUND) { // Focus is on UI Sound
             if (getKeyOn(KEY_LEFT) || getKeyOn(KEY_RIGHT)) {
                 sfxPlay(SFX_CURSOR);
                 gPS5TempUISound = !gPS5TempUISound; // Toggle On/Off
             }
             if (getKey(KEY_UP)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 1;
+                gPS5SubSel = PS5_SET_SELECT_BTN;
             }
             if (getKey(KEY_DOWN)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 3;
+                gPS5SubSel = PS5_SET_SHOW_COVERS;
             }
-        } else if (gPS5SubSel == 3) { // Focus is on Show Cover Images
+        } else if (gPS5SubSel == PS5_SET_SHOW_COVERS) { // Focus is on Show Cover Images
             if (getKeyOn(KEY_LEFT) || getKeyOn(KEY_RIGHT)) {
                 sfxPlay(SFX_CURSOR);
                 gPS5TempShowCoverImages = !gPS5TempShowCoverImages;
@@ -2652,13 +3376,13 @@ void menuHandleInputMenu()
             }
             if (getKey(KEY_UP)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 2;
+                gPS5SubSel = PS5_SET_UI_SOUND;
             }
             if (getKey(KEY_DOWN)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 4;
+                gPS5SubSel = PS5_SET_SHOW_LOGO;
             }
-        } else if (gPS5SubSel == 4) { // Focus is on Show Games Logo
+        } else if (gPS5SubSel == PS5_SET_SHOW_LOGO) { // Focus is on Show Games Logo
             if (getKeyOn(KEY_LEFT) || getKeyOn(KEY_RIGHT)) {
                 sfxPlay(SFX_CURSOR);
                 gPS5TempShowGamesLogo = !gPS5TempShowGamesLogo;
@@ -2666,13 +3390,13 @@ void menuHandleInputMenu()
             }
             if (getKey(KEY_UP)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 3;
+                gPS5SubSel = PS5_SET_SHOW_COVERS;
             }
             if (getKey(KEY_DOWN)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 5;
+                gPS5SubSel = PS5_SET_SORT_GAMES;
             }
-        } else if (gPS5SubSel == 5) { // Focus is on Sorting Games
+        } else if (gPS5SubSel == PS5_SET_SORT_GAMES) { // Focus is on Sorting Games
             if (getKeyOn(KEY_LEFT) || getKeyOn(KEY_RIGHT)) {
                 sfxPlay(SFX_CURSOR);
                 gPS5TempSortMode = !gPS5TempSortMode;
@@ -2680,79 +3404,163 @@ void menuHandleInputMenu()
             }
             if (getKey(KEY_UP)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 4;
+                gPS5SubSel = PS5_SET_SHOW_LOGO;
             }
             if (getKey(KEY_DOWN)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 6;
+                gPS5SubSel = PS5_SET_CONTROLLER;
             }
-        } else if (gPS5SubSel == 6) { // Focus is on Controller
+        } else if (gPS5SubSel == PS5_SET_CONTROLLER) { // Focus is on Controller
             if (getKeyOn(KEY_LEFT)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5TempControllerType = gPS5TempControllerType > 0 ? gPS5TempControllerType - 1 : 3;
+                gPS5TempControllerType = gPS5TempControllerType > 0 ? gPS5TempControllerType - 1 : 2;
             }
             if (getKeyOn(KEY_RIGHT)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5TempControllerType = gPS5TempControllerType < 3 ? gPS5TempControllerType + 1 : 0;
+                gPS5TempControllerType = gPS5TempControllerType < 2 ? gPS5TempControllerType + 1 : 0;
             }
             if (getKeyOn(KEY_CROSS) || getKeyOn(gSelectButton)) {
-                int i;
-                u8 raw[72];
                 sfxPlay(SFX_CONFIRM);
-                gPS5ControllerLogVisible = 1;
-                gPS5ControllerLogStep = 0;
-                gPS5ControllerLogCaptured = 0;
-                gPS5ControllerLogNavTestEnabled = 0;
-                gPS5ControllerLogBridgePadData = 0;
-                for (i = 0; i < 20; i++)
-                    gPS5ControllerLogLines[i][0] = '\0';
-                snprintf(gPS5ControllerLogStatus, sizeof(gPS5ControllerLogStatus), "Cross: capture  Square: save  Triangle: nav test  Circle: close");
-                ps5ReadControllerRaw(raw);
+                if (gPS5TempControllerType == 2) {
+                    gPS5BtManagerVisible = 1;
+                    gPS5BtManagerSel = 0;
+                    snprintf(gPS5BtManagerStatus, sizeof(gPS5BtManagerStatus), "Put BT pad in pairing mode and press Scan.");
+                    ps5BtManagerRefresh(1);
+                    p5TransitionTrigger(P5_SCR_SETTINGS, P5_SCR_BT, 1);
+                } else {
+                    int i;
+                    u8 raw[72];
+                    gPS5ControllerLogVisible = 1;
+                    gPS5ControllerLogStep = 0;
+                    gPS5ControllerLogCaptured = 0;
+                    gPS5ControllerLogNavTestEnabled = 0;
+                    gPS5ControllerLogBridgePadData = 0;
+                    for (i = 0; i < 20; i++)
+                        gPS5ControllerLogLines[i][0] = '\0';
+                    snprintf(gPS5ControllerLogStatus, sizeof(gPS5ControllerLogStatus), "Cross: capture  Square: save  Triangle: nav test  Circle: close");
+                    ps5ReadControllerRaw(raw);
+                    p5TransitionTrigger(P5_SCR_SETTINGS, P5_SCR_CTRL_LOG, 1);
+                }
             }
             if (getKey(KEY_UP)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 5;
+                gPS5SubSel = PS5_SET_SORT_GAMES;
             }
             if (getKey(KEY_DOWN)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 7;
+                gPS5SubSel = PS5_SET_PLAYER_SLOT;
             }
-        } else if (gPS5SubSel == 7) { // Focus is on Game Covers
+        } else if (gPS5SubSel == PS5_SET_PLAYER_SLOT) { // Focus is on Player Slot
+            if (getKeyOn(KEY_LEFT)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5TempPortMode = gPS5TempPortMode > 0 ? gPS5TempPortMode - 1 : PADEMU_PORTMODE_COUNT - 1;
+            }
+            if (getKeyOn(KEY_RIGHT)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5TempPortMode = (gPS5TempPortMode + 1) % PADEMU_PORTMODE_COUNT;
+            }
+            if (getKey(KEY_UP)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5SubSel = PS5_SET_CONTROLLER;
+            }
+            if (getKey(KEY_DOWN)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5SubSel = PS5_SET_BUTTON_REMAP;
+            }
+        } else if (gPS5SubSel == PS5_SET_BUTTON_REMAP) { // Focus is on Button Remap
+            if (getKeyOn(KEY_LEFT)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5TempRemapPreset = gPS5TempRemapPreset > 0 ? gPS5TempRemapPreset - 1 : PAD_REMAP_PRESET_COUNT - 1;
+                if (gPS5TempRemapPreset != PAD_REMAP_PRESET_CUSTOM) {
+                    uint32_t rlo, rhi;
+                    padRemapGetPresetMasks(gPS5TempRemapPreset, &rlo, &rhi);
+                    gPS5TempRemapLo = rlo;
+                    gPS5TempRemapHi = rhi;
+                }
+            }
+            if (getKeyOn(KEY_RIGHT)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5TempRemapPreset = (gPS5TempRemapPreset + 1) % PAD_REMAP_PRESET_COUNT;
+                if (gPS5TempRemapPreset != PAD_REMAP_PRESET_CUSTOM) {
+                    uint32_t rlo, rhi;
+                    padRemapGetPresetMasks(gPS5TempRemapPreset, &rlo, &rhi);
+                    gPS5TempRemapLo = rlo;
+                    gPS5TempRemapHi = rhi;
+                }
+            }
+            if (getKeyOn(KEY_CROSS) || getKeyOn(gSelectButton)) {
+                sfxPlay(SFX_CONFIRM);
+                if (gPS5TempRemapPreset != PAD_REMAP_PRESET_CUSTOM) {
+                    uint32_t rlo, rhi;
+                    padRemapGetPresetMasks(gPS5TempRemapPreset, &rlo, &rhi);
+                    gPS5TempRemapLo = rlo;
+                    gPS5TempRemapHi = rhi;
+                }
+                gPS5RemapOverlaySel = 0;
+                gPS5RemapOverlayVisible = 1;
+                p5TransitionTrigger(P5_SCR_SETTINGS, P5_SCR_REMAP, 1);
+            }
+            if (getKey(KEY_UP)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5SubSel = PS5_SET_PLAYER_SLOT;
+            }
+            if (getKey(KEY_DOWN)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5SubSel = PS5_SET_FMCB_AUTOBOOT;
+            }
+        } else if (gPS5SubSel == PS5_SET_FMCB_AUTOBOOT) { // Focus is on FMCB Auto-Boot
+            if (getKeyOn(KEY_CROSS) || getKeyOn(gSelectButton)) {
+                sfxPlay(SFX_CONFIRM);
+                ps5FmcbProbe();
+                gPS5FmcbOverlaySel = gPS5FmcbEnabled ? 1 : 0;
+                gPS5FmcbOverlayVisible = 1;
+                p5TransitionTrigger(P5_SCR_SETTINGS, P5_SCR_FMCB, 1);
+            }
+            if (getKey(KEY_UP)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5SubSel = PS5_SET_BUTTON_REMAP;
+            }
+            if (getKey(KEY_DOWN)) {
+                sfxPlay(SFX_CURSOR);
+                gPS5SubSel = PS5_SET_CARD_COVERS;
+            }
+        } else if (gPS5SubSel == PS5_SET_CARD_COVERS) { // Focus is on Game Covers
             if (getKeyOn(KEY_LEFT) || getKeyOn(KEY_RIGHT)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 8;
+                gPS5SubSel = PS5_SET_CARD_UDPFS;
             }
             if (getKey(KEY_DOWN)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 0;
+                gPS5SubSel = PS5_SET_UI_SKIN;
             }
             if (getKey(KEY_UP)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 6;
+                gPS5SubSel = PS5_SET_FMCB_AUTOBOOT;
             }
             if (getKeyOn(KEY_CROSS) || getKeyOn(gSelectButton)) {
                 sfxPlay(SFX_CONFIRM);
                 gPS5CoverDownloadMode = PS5_COVER_DOWNLOAD_MISSING;
                 gPS5CoverDownloadStatus = PS5_COVER_DOWNLOAD_PROMPT;
             }
-        } else if (gPS5SubSel == 8) { // Focus is on SMB Settings
+        } else if (gPS5SubSel == PS5_SET_CARD_UDPFS) { // Focus is on UDPFS Settings
             if (getKeyOn(KEY_LEFT) || getKeyOn(KEY_RIGHT)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 7;
+                gPS5SubSel = PS5_SET_CARD_COVERS;
             }
             if (getKey(KEY_DOWN)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 0;
+                gPS5SubSel = PS5_SET_UI_SKIN;
             }
             if (getKey(KEY_UP)) {
                 sfxPlay(SFX_CURSOR);
-                gPS5SubSel = 0;
+                gPS5SubSel = PS5_SET_FMCB_AUTOBOOT;
             }
             if (getKeyOn(KEY_CROSS) || getKeyOn(gSelectButton)) {
                 extern int gPS5SettingsPage;
                 sfxPlay(SFX_CONFIRM);
                 gPS5SettingsPage = 1;
-                gPS5SmbSettingsSel = 0;
+                gPS5UdpfsSettingsSel = 0;
+                p5TransitionTrigger(P5_SCR_SETTINGS, P5_SCR_UDPFS, 1);
             }
         }
         return;
@@ -2884,21 +3692,24 @@ void menuHandleInputMain()
         extern int gPS5ShowCoverImages;
         extern int gPS5ShowGamesLogo;
         extern int gPS5SortMode;
-        if (ps5HandleSmbDialogInput()) {
+        if (ps5HandleUdpfsCheckDialogInput()) {
             return;
         }
-        if (ps5HandleSmbCheckDialogInput()) {
+        if (gPS5ActiveTab == 1 && (gPS5ControllerLogVisible || gPS5RemapOverlayVisible || gPS5BtManagerVisible || gPS5FmcbOverlayVisible)) {
+            menuHandleInputMenu();
             return;
         }
-        if (ps5SmbConsumeInputWhileBusy())
-            return;
-        ps5PollXboxNavigation();
         if (getKeyOn(KEY_L1)) {
+            int prevTab = gPS5ActiveTab;
             sfxPlay(SFX_CURSOR);
             if (gPS5ActiveTab == 1) {
                 if (gVMode != gPS5SavedVMode) {
                     gVMode = gPS5SavedVMode;
-                    applyConfig(-1, -1, 0);
+                    applyConfig(thmGetGuiValue(), -1, 1);
+                }
+                if (gPS5SavedUiSkin >= 0) {
+                    gPS5UiSkin = gPS5SavedUiSkin;
+                    gPS5TempUiSkin = gPS5SavedUiSkin;
                 }
                 gPS5UISound = gPS5SavedUISound;
                 gPS5ShowCoverImages = gPS5SavedShowCoverImages;
@@ -2906,18 +3717,33 @@ void menuHandleInputMain()
                 gPS5SortMode = gPS5SavedSortMode;
             }
             gPS5TempVMode = gPS5SavedVMode;
+            gPS5TempGameGSM = gPS5SavedGameGSM;
             gPS5TempUISound = gPS5SavedUISound;
             gPS5TempShowCoverImages = gPS5SavedShowCoverImages;
             gPS5TempShowGamesLogo = gPS5SavedShowGamesLogo;
             gPS5TempSortMode = gPS5SavedSortMode;
+#ifdef PADEMU
+            gPS5TempControllerType = gPS5SavedControllerType;
+            gPS5TempPortMode = gPS5SavedPortMode;
+            gPS5TempRemapPreset = gPS5SavedRemapPreset;
+            gPS5TempRemapLo = gPS5SavedRemapLo;
+            gPS5TempRemapHi = gPS5SavedRemapHi;
+#endif
             gPS5ActiveTab = gPS5ActiveTab == 1 ? 2 : 0;
+            if (gPS5ActiveTab != prevTab) {
+                int fromScr = prevTab == 1 ? P5_SCR_SETTINGS : (prevTab == 2 ? P5_SCR_APPS : P5_SCR_GAMES);
+                int toScr = gPS5ActiveTab == 1 ? P5_SCR_SETTINGS : (gPS5ActiveTab == 2 ? P5_SCR_APPS : P5_SCR_GAMES);
+                p5TransitionTrigger(fromScr, toScr, -1);
+            }
             if (gPS5ActiveTab == 2)
                 ps5QueueAppsScan(0);
             return;
         } else if (getKeyOn(KEY_R1)) {
+            int prevTab = gPS5ActiveTab;
             sfxPlay(SFX_CURSOR);
             if (gPS5ActiveTab == 0) {
                 gPS5ActiveTab = 2;
+                p5TransitionTrigger(P5_SCR_GAMES, P5_SCR_APPS, 1);
                 ps5QueueAppsScan(0);
                 return;
             }
@@ -2925,6 +3751,10 @@ void menuHandleInputMain()
                 extern int gPS5SubSel;
                 gPS5SavedVMode = gVMode; // Backup current resolution when switching to settings
                 gPS5TempVMode = gVMode;
+                gPS5SavedUiSkin = gPS5UiSkin;
+                gPS5TempUiSkin = gPS5UiSkin;
+                gPS5SavedGameGSM = ps5LoadGlobalGameGSM();
+                gPS5TempGameGSM = gPS5SavedGameGSM;
                 gPS5SavedUISound = gPS5UISound;
                 gPS5TempUISound = gPS5UISound;
                 gPS5SavedShowCoverImages = gPS5ShowCoverImages;
@@ -2933,26 +3763,31 @@ void menuHandleInputMain()
                 gPS5TempShowGamesLogo = gPS5ShowGamesLogo;
                 gPS5SavedSortMode = gPS5SortMode;
                 gPS5TempSortMode = gPS5SortMode;
-                ps5CopySmbSettingsToTemp();
+#ifdef PADEMU
+                gPS5SavedControllerType = guiGameGetPadEmuGlobalController();
+                gPS5TempControllerType = gPS5SavedControllerType;
+                gPS5SavedPortMode = guiGameGetPadEmuGlobalPortMode();
+                gPS5TempPortMode = gPS5SavedPortMode;
+                gPS5SavedRemapPreset = guiGameGetPadRemapGlobal(&gPS5SavedRemapLo, &gPS5SavedRemapHi);
+                gPS5TempRemapPreset = gPS5SavedRemapPreset;
+                gPS5TempRemapLo = gPS5SavedRemapLo;
+                gPS5TempRemapHi = gPS5SavedRemapHi;
+#endif
+                ps5CopyUdpfsSettingsToTemp();
                 {
                     extern int gPS5SettingsPage;
                     gPS5SettingsPage = 0;
                 }
-                gPS5SubSel = 7;
+                gPS5SubSel = PS5_SET_CARD_COVERS;
             }
             gPS5ActiveTab = 1;
+            if (prevTab != 1)
+                p5TransitionTrigger(prevTab == 2 ? P5_SCR_APPS : P5_SCR_GAMES, P5_SCR_SETTINGS, 1);
             // Initialize mainMenuCurrent if needed
             if (!menuGetMainMenuCurrent()) {
                 menuSetMainMenuCurrent(menuGetMainMenu());
             }
             return;
-        }
-
-        if (gPS5ActiveTab == 0 && gETHStartMode != START_MODE_DISABLED && gPS5SmbPromptState == 0 && ps5CanStartSmbLoad()) {
-            item_list_t *eth = ethGetObject(0);
-            if (eth != NULL && (!eth->enabled || gNetworkStartup != 0)) {
-                ps5QueueSmbLoad();
-            }
         }
 
         if (gPS5ActiveTab == 1) {
@@ -3063,35 +3898,15 @@ void menuHandleInputMain()
             if (gPS5ActiveTab == 0) {
                 extern unsigned int gPS5RefreshBusyFrame;
                 extern int guiFrameId;
-                if (gETHStartMode != START_MODE_DISABLED) {
-                    if (ps5SmbRefreshIsBusy() || bdmIsDeviceLoading() || ioHasPendingRequests() || (gPS5RefreshBusyFrame && guiFrameId - (int)gPS5RefreshBusyFrame < 120) || (gPS5SmbManualRefreshFrame && guiFrameId - (int)gPS5SmbManualRefreshFrame < 120)) {
-                        sfxPlay(SFX_MESSAGE);
-                    } else {
-                        sfxPlay(SFX_CONFIRM);
-                        gPS5RefreshBusyFrame = guiFrameId;
-                        if (!ps5SmbKnownLinkDown()) {
-                            oplRefreshMergedGameList();
-                            gPS5SmbManualRefreshFrame = guiFrameId;
-                            gPS5SmbAutoStartFrame = guiFrameId;
-                            gPS5SmbPromptState = 0;
-                            ps5QueueSmbLoad();
-                        } else {
-                            ps5RetryMissingCoverCache();
-                            gPS5SmbPromptState = 1;
-                            gPS5SmbLoadStatus = 0;
-                            gPS5SmbRefreshQueued = 0;
-                            gPS5SmbHadGamesBeforeLoad = 0;
-                            gPS5SmbUiLoading = 0;
-                        }
-                    }
+                if (gPS5UdpfsUiLoading || bdmIsDeviceLoading() || ioHasPendingRequests() || (gPS5RefreshBusyFrame && guiFrameId - (int)gPS5RefreshBusyFrame < 120)) {
+                    sfxPlay(SFX_MESSAGE);
                 } else {
-                    if (bdmIsDeviceLoading() || ioHasPendingRequests() || (gPS5RefreshBusyFrame && guiFrameId - (int)gPS5RefreshBusyFrame < 120)) {
-                        sfxPlay(SFX_MESSAGE);
-                    } else {
-                        sfxPlay(SFX_CONFIRM);
-                        gPS5RefreshBusyFrame = guiFrameId;
+                    sfxPlay(SFX_CONFIRM);
+                    gPS5RefreshBusyFrame = guiFrameId;
+                    if (gUDPFSStartMode != START_MODE_DISABLED)
+                        ioPutRequest(IO_CUSTOM_SIMPLEACTION, &ps5ApplyUdpfsSettingsTask);
+                    else
                         oplRefreshMergedGameList();
-                    }
                 }
             }
         } else {
@@ -3168,9 +3983,29 @@ static const char *ps5GameOptionValue(int menuID, char *buffer, int size)
 
     switch (menuID) {
         case GAME_PS5_GSM_RESOLUTION:
-            if (ps5GameGSMResolution < 0 || ps5GameGSMResolution >= PS5_GAME_RESOLUTION_COUNT)
-                ps5GameGSMResolution = 0;
-            snprintf(buffer, size, "%s", ps5GameResolutionNames[ps5GameGSMResolution]);
+            ps5GameGSMLabel(ps5GameGSMSelection, buffer, size);
+            break;
+        case GAME_PS5_GSM_FIELDFIX:
+            if (ps5GameGSMFieldFix < 0 || ps5GameGSMFieldFix >= PS5_GAME_GSM_FIELDFIX_COUNT)
+                ps5GameGSMFieldFix = 0;
+            snprintf(buffer, size, "%s", ps5GSMFieldFixNames[ps5GameGSMFieldFix]);
+            break;
+        case GAME_PS5_PADEMU_DRIVER:
+            if (ps5GamePadEmuDriver < 0 || ps5GamePadEmuDriver >= PS5_GAME_PADDRIVER_COUNT)
+                ps5GamePadEmuDriver = 0;
+            snprintf(buffer, size, "%s", ps5PadDriverNames[ps5GamePadEmuDriver]);
+            break;
+        case GAME_PS5_PADEMU_PORT:
+            if (ps5GamePadEmuPort <= 0 || ps5GamePadEmuPort > PADEMU_PORTMODE_COUNT)
+                snprintf(buffer, size, "Global");
+            else
+                snprintf(buffer, size, "%s", ps5PortModeNames[ps5GamePadEmuPort - 1]);
+            break;
+        case GAME_PS5_PADEMU_REMAP:
+            if (ps5GamePadRemap <= 0 || ps5GamePadRemap > PAD_REMAP_PRESET_COUNT)
+                snprintf(buffer, size, "Global");
+            else
+                snprintf(buffer, size, "%s", ps5RemapPresetNames[ps5GamePadRemap - 1]);
             break;
         default:
             buffer[0] = '\0';
@@ -3263,32 +4098,31 @@ void menuRenderGameMenu()
     extern int gPS5Mode;
 
     if (gPS5Mode) {
+        extern int guiFrameId;
         submenu_list_t *it;
         int count = 0, selected = 0, index = 0;
         int ps5Width, ps5Height;
         char value[64];
         int listX, labelX, listY, rowW, footerY;
-        int rowStep = 42;
-        int headerH = 58;
+        int rowStep = 40;
         int footerTop;
-        int listTop = 88;
-        int listBottom = 390;
+        int listTop = 98;
+        int listBottom = 396;
         int listScrollOffset = 0;
         int focusY = 0;
-        u64 footerColor = GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80);
-        u64 focusedColor = GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80);
-        u64 rowColor = GS_SETREG_RGBA(0x58, 0x58, 0x58, 0x56);
         int semiBoldFont = thmGetPS5SemiBoldFont();
+        int headerFont = thmGetPS5HeaderFont();
 
         rmGetScreenExtents(&ps5Width, &ps5Height);
-        footerTop = ps5Height - 44;
-        listX = 64;
+        footerTop = ps5Height - 42;
+        listX = 48;
         listY = listTop;
-        labelX = listX + 36;
-        rowW = ps5Width - labelX - 64;
-        footerY = ps5Height - 20;
+        labelX = listX + 24;
+        rowW = ps5Width - labelX - 48;
+        footerY = ps5Height - 19;
 
-        rmDrawRect(0, 0, ps5Width, ps5Height, GS_SETREG_RGBA(0, 0, 0, 0x80));
+        p5TransitionTick();
+        p5DrawBackdrop(P5_BG_OPTIONS, guiFrameId);
 
         if (!ps5GameOptionsSourceIsAvailable()) {
             extern int gPS5ActiveTab;
@@ -3317,62 +4151,60 @@ void menuRenderGameMenu()
             listScrollOffset = focusY - listTop;
         listY -= listScrollOffset;
 
-        rmDrawRect(0, 0, ps5Width, headerH, GS_SETREG_RGBA(0, 0, 0, 0x80));
-        rmDrawRect(0, footerTop, ps5Width, ps5Height - footerTop, GS_SETREG_RGBA(0, 0, 0, 0x80));
-        rmDrawRect(0, headerH, ps5Width, 1, GS_SETREG_RGBA(0x38, 0x38, 0x38, 0x40));
-        rmDrawRect(0, footerTop, ps5Width, 1, GS_SETREG_RGBA(0x38, 0x38, 0x38, 0x40));
-        {
-            const char *gameTitle = submenuItemGetText(&selected_item->item->current->item);
-            int artW = 42;
-            int artH = 42;
-            int artX = listX;
-            int artY = 12;
-            int titleX = artX + artW + 8;
-
-            drawPS5GameHeaderArtwork(gameTitle, artX, artY, artW, artH);
-            fntRenderString(thmGetPS5HeaderFont(), titleX, 12, ALIGN_LEFT, ps5Width - titleX - 64, 0, gameTitle, GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x80));
-            fntRenderString(gTheme->fonts[1], titleX, 36, ALIGN_LEFT, 0.78f, 0.78f, "Game Options", GS_SETREG_RGBA(0x58, 0x58, 0x58, 0x56));
-        }
-
-        {
-            int resY = listY;
-            int focused = selected == 0;
+        index = 0;
+        for (it = gameMenu; it; it = it->next, index++) {
+            int ox = p5TransitionContentOffsetX(index);
+            int oy = p5TransitionContentOffsetY(index);
+            int y = listY + index * rowStep + oy;
+            int focused = (selected == index);
             int rowFont = focused ? semiBoldFont : gTheme->fonts[1];
-            if (resY >= listTop - rowStep && resY <= listBottom + rowStep) {
-                if (focused)
-                    drawPS5GameFocusIndicator(labelX, resY);
-                fntRenderString(rowFont, labelX, resY, ALIGN_LEFT | ALIGN_VCENTER, 0, 0, "Resolution", focused ? focusedColor : rowColor);
-                ps5GameOptionValue(GAME_PS5_GSM_RESOLUTION, value, sizeof(value));
-                {
-                    char resValue[80];
-                    snprintf(resValue, sizeof(resValue), "<%s>", value);
-                    fntRenderString(rowFont, labelX + rowW, resY, ALIGN_RIGHT | ALIGN_VCENTER, 0, 0, resValue, focused ? focusedColor : rowColor);
-                }
-            }
-        }
-
-        for (index = 0; index < COMPAT_MODE_COUNT; index++) {
-            int y = listY + (index + 1) * rowStep;
-            int focused = selected == index + 1;
-            int enabled = (ps5GameCompatMode & (1 << index)) != 0;
-            u64 text = focused ? focusedColor : rowColor;
-            u64 status = focused ? focusedColor : rowColor;
-            int rowFont = focused ? semiBoldFont : gTheme->fonts[1];
+            char valFormatted[80];
 
             if (y < listTop - rowStep || y > listBottom + rowStep)
                 continue;
-            snprintf(value, sizeof(value), "Mode %d", index + 1);
-            if (focused)
-                drawPS5GameFocusIndicator(labelX, y);
-            fntRenderString(rowFont, labelX, y, ALIGN_LEFT | ALIGN_VCENTER, 0, 0, value, text);
-            fntRenderString(rowFont, labelX + rowW, y, ALIGN_RIGHT | ALIGN_VCENTER, 0, 0, enabled ? "<On>" : "<Off>", status);
+
+            p5DrawSlantedBar(labelX - 12 + ox, y - 16, rowW + 22, 32, focused, 0, guiFrameId);
+            fntRenderString(rowFont, labelX + 6 + ox, y, ALIGN_LEFT | ALIGN_VCENTER, 0, 0, submenuItemGetText(&it->item),
+                            focused ? P5_COL_WHITE : P5_COL_MUTED);
+            ps5GameOptionValue(it->item.id, value, sizeof(value));
+            snprintf(valFormatted, sizeof(valFormatted), "< %s >", value);
+            p5DrawToggleBox(rowFont, labelX + rowW + ox, y, valFormatted, focused);
         }
 
-        {
-            int nextX = drawPS5GameIconAndText(CROSS_ICON, "Play", semiBoldFont, listX, footerY, footerColor);
-            drawPS5GameIconAndText(SQUARE_ICON, "Save", semiBoldFont, nextX + 22, footerY, footerColor);
-            drawPS5GameRightIconAndText(CIRCLE_ICON, "Close", semiBoldFont, ps5Width - 64, footerY, footerColor);
+        /* Header banner: Persona 5 angled ribbon vs Classic PS5 minimalist black bar */
+        if (p5SkinIsPersona5()) {
+            rmDrawQuadColor(0.0f, 0.0f, 640.0f, 0.0f, 0.0f, 70.0f, 640.0f, 60.0f, GS_SETREG_RGBA(0x08, 0x08, 0x08, 0x7A));
+            rmDrawQuadColor(0.0f, 70.0f, 640.0f, 60.0f, 0.0f, 73.0f, 640.0f, 63.0f, P5_COL_WHITE);
+            rmDrawQuadColor(0.0f, 73.0f, 640.0f, 63.0f, 0.0f, 76.0f, 640.0f, 66.0f, P5_COL_RED);
+        } else {
+            rmDrawRectPrecise(0, 0, 640, 72, GS_SETREG_RGBA(0x00, 0x00, 0x00, 0x80));
+            rmDrawRectPrecise(0, 72, 640, 1, GS_SETREG_RGBA(0x38, 0x38, 0x38, 0x48));
         }
+        {
+            const char *gameTitle = submenuItemGetText(&selected_item->item->current->item);
+            char fittedTitle[96];
+            int artW = 48;
+            int artH = 48;
+            int artX = 34;
+            int artY = 12;
+            int titleX = artX + artW + 18;
+
+            strncpy(fittedTitle, gameTitle, sizeof(fittedTitle) - 1);
+            fittedTitle[sizeof(fittedTitle) - 1] = '\0';
+            fntFitString(headerFont, fittedTitle, ps5Width - titleX - 160);
+
+            drawPS5GameHeaderArtwork(gameTitle, artX, artY, artW, artH);
+            fntRenderString(headerFont, titleX, 12, ALIGN_LEFT, 0, 0, fittedTitle, P5_COL_WHITE);
+            p5DrawRansomText(semiBoldFont, titleX, 38, p5SkinIsPersona5() ? "GAME OPTIONS" : "Game Options", 1, 220);
+        }
+
+        p5DrawFooterStrip(footerTop);
+        {
+            int nextX = p5DrawHintBadge(CROSS_ICON, "Play", semiBoldFont, 26, footerY, 1);
+            p5DrawHintBadge(SQUARE_ICON, "Save", semiBoldFont, nextX, footerY, 1);
+            p5DrawRightHintBadge(CIRCLE_ICON, "Close", semiBoldFont, ps5Width - 26, footerY, 1);
+        }
+        p5TransitionDrawOverlay(guiFrameId);
         return;
     }
 
@@ -3441,11 +4273,35 @@ static void ps5GameOptionChange(int menuID, int direction)
 
     switch (menuID) {
         case GAME_PS5_GSM_RESOLUTION:
-            ps5GameGSMResolution += direction;
-            if (ps5GameGSMResolution < 0)
-                ps5GameGSMResolution = PS5_GAME_RESOLUTION_COUNT - 1;
-            else if (ps5GameGSMResolution >= PS5_GAME_RESOLUTION_COUNT)
-                ps5GameGSMResolution = 0;
+            ps5GameGSMSelection = ps5GameGSMStep(ps5GameGSMSelection, direction, 1);
+            break;
+        case GAME_PS5_GSM_FIELDFIX:
+            ps5GameGSMFieldFix += direction;
+            if (ps5GameGSMFieldFix < 0)
+                ps5GameGSMFieldFix = PS5_GAME_GSM_FIELDFIX_COUNT - 1;
+            else if (ps5GameGSMFieldFix >= PS5_GAME_GSM_FIELDFIX_COUNT)
+                ps5GameGSMFieldFix = 0;
+            break;
+        case GAME_PS5_PADEMU_DRIVER:
+            ps5GamePadEmuDriver += direction;
+            if (ps5GamePadEmuDriver < 0)
+                ps5GamePadEmuDriver = PS5_GAME_PADDRIVER_COUNT - 1;
+            else if (ps5GamePadEmuDriver >= PS5_GAME_PADDRIVER_COUNT)
+                ps5GamePadEmuDriver = 0;
+            break;
+        case GAME_PS5_PADEMU_PORT:
+            ps5GamePadEmuPort += direction;
+            if (ps5GamePadEmuPort < 0)
+                ps5GamePadEmuPort = PADEMU_PORTMODE_COUNT;
+            else if (ps5GamePadEmuPort > PADEMU_PORTMODE_COUNT)
+                ps5GamePadEmuPort = 0;
+            break;
+        case GAME_PS5_PADEMU_REMAP:
+            ps5GamePadRemap += direction;
+            if (ps5GamePadRemap < 0)
+                ps5GamePadRemap = PAD_REMAP_PRESET_COUNT;
+            else if (ps5GamePadRemap > PAD_REMAP_PRESET_COUNT)
+                ps5GamePadRemap = 0;
             break;
     }
 }
@@ -3507,7 +4363,7 @@ void menuHandleInputGameMenu()
             sfxPlay(SFX_CONFIRM);
             ps5GameOptionsSave(itemConfig);
             if (sourceSupport != NULL && sourceId >= 0) {
-                if (!(sourceSupport->mode >= BDM_MODE && sourceSupport->mode < ETH_MODE))
+                if (!(sourceSupport->mode >= BDM_MODE && sourceSupport->mode < UDPFS_MODE))
                     ps5DrawLaunchLoadingTransition();
                 sourceSupport->itemLaunch(sourceSupport, sourceId, itemConfig);
             }

@@ -4,6 +4,7 @@
 #include "irx.h"
 
 #include <ds34common.h>
+#include <hid_gamepad.h>
 
 #define DS3       0
 #define DS4       1
@@ -14,7 +15,17 @@
 #define MODEL_GUITAR 1
 #define MODEL_PS2    3
 
-#define MAX_BUFFER_SIZE 64 // Size of general purpose data buffer
+#define MAX_BUFFER_SIZE    64 // Size of general purpose data buffer
+#define MAX_HID_CANDIDATES 4
+
+typedef struct
+{
+    u8 intfNum;
+    u8 packetSize;
+    u16 reportDescLen;
+    void *epInDesc;
+    void *epOutDesc;
+} hid_intf_candidate_t;
 
 typedef struct _usb_ds34
 {
@@ -26,10 +37,25 @@ typedef struct _usb_ds34
     int outEndp;
     u16 vid;
     u16 pid;
+    u16 xbox_chunk_len;
+    u32 xbox_gen;
     u8 enabled;
     u8 status;
     u8 type;      // 0 - ds3, 1 - ds4, 2 - guitar hero guitar, 3 - rock band guitar
     u8 xbox_seq;
+    u8 xbox_proto;
+    u8 xbox_intf_num;
+    u8 xbox_packet_size;
+    u8 xbox_input_seen;
+    u8 xbox_hid_ready;
+    u8 xbox_hid_rejected;
+    u8 xbox_hid_cand_count;
+    u8 xbox_hid_active_cand;
+    u8 xbox_has_boot_kbd;
+    s8 twin_parent;
+    s8 twin_child;
+    hid_intf_candidate_t xbox_hid_cands[MAX_HID_CANDIDATES];
+    hid_gamepad_layout_t xbox_hid_layout;
     u8 oldled[4]; // rgb for ds4 and blink
     u8 lrum;
     u8 rrum;

@@ -12,7 +12,7 @@ enum IO_MODES {
     BDM_MODE2,
     BDM_MODE3,
     BDM_MODE4,
-    ETH_MODE,
+    UDPFS_MODE,
     HDD_MODE,
     APP_MODE,
 
@@ -31,22 +31,18 @@ enum ERROR_CODE {
 
     // Ethernet (module startup) error codes
     ERROR_ETH_MODULE_NETIF_FAILURE = 200,
-    ERROR_ETH_MODULE_SMBMAN_FAILURE,
     // HDD (module startup) error codes
     ERROR_HDD_MODULE_ATAD_FAILURE = 220,
     ERROR_HDD_MODULE_HDD_FAILURE,
     ERROR_HDD_MODULE_PFS_FAILURE,
 
-    // Ethernet (software) error codes
-    ERROR_ETH_SMB_CONN = 300,
-    ERROR_ETH_SMB_LOGON,
-    ERROR_ETH_SMB_ECHO,
-    ERROR_ETH_SMB_OPENSHARE,
-    ERROR_ETH_SMB_LISTSHARES,
-    ERROR_ETH_SMB_LISTGAMES,
+    // UDPFS / Ethernet errors
+    ERROR_UDPFS_CONN = 300,
+    ERROR_UDPFS_IP_CONFLICT,
     // Ethernet (hardware) error codes
     ERROR_ETH_LINK_FAIL = 310,
     ERROR_ETH_DHCP_FAIL,
+    ERROR_ETH_UDPFS_CONFLICT,
 
     // HDD error codes
     ERROR_HDD_IF_NOT_DETECTED = 400,
